@@ -190,7 +190,7 @@ function createPprofVisitor(
   const packColumns = columnNumbers === 'pack';
   const emitColumns = columnNumbers === 'emit';
   let labelCaches:
-    | Map<string, {keyIndex: number; labels: Map<number, Label>}>
+    | Map<string, {keyIndex: number; labels: Map<string, Label>}>
     | undefined;
   for (const key of lowCardinalityLabels) {
     labelCaches ??= new Map();
@@ -313,15 +313,16 @@ function createPprofVisitor(
       const cache = labelCaches?.get(key);
       const keyIndex = cache?.keyIndex ?? stringTable.dedup(key);
       const isString = typeof value === 'string';
-      const str = isString ? stringTable.dedup(value) : 0;
       const num = isString ? 0 : value || 0;
-      const cached = cache?.labels.get(str);
+      // An empty string and a numeric label both use string ID 0.
+      const cached = cache?.labels.get(isString ? value : '');
       if (cached?.num === num) {
         labels[i] = cached;
       } else {
+        const str = isString ? stringTable.dedup(value) : 0;
         const label = new Label({key: keyIndex, str, num});
         if (cache !== undefined && cached === undefined) {
-          cache.labels.set(str, label);
+          cache.labels.set(isString ? value : '', label);
         }
         labels[i] = label;
       }
