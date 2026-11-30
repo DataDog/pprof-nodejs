@@ -19,10 +19,66 @@
 // Modified to map from generated code to source code, rather than from source
 // code to generated code.
 
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import {Worker} from 'node:worker_threads';
+
 import * as fs from 'fs';
 import * as path from 'path';
 import * as sourceMap from 'source-map';
 import {logger} from '../logger';
+
+export interface MapInfoCompiled {
+  mapFileDir: string;
+  mapConsumer: sourceMap.RawSourceMap;
+}
+
+export interface GeneratedLocation {
+  file: string;
+  name?: string;
+  line: number;
+  column: number;
+}
+
+export interface SourceLocation {
+  file?: string;
+  name?: string;
+  line?: number;
+  column?: number;
+  /** True when the file declares a sourceMappingURL but the map could not be found. */
+  missingMapFile?: boolean;
+}
+
+interface DeclaredMap {
+  mapDir: string;
+  content: string;
+}
+
+interface MissingMap {
+  missingMapFile: true;
+  definitive: boolean;
+}
+
+type DeclaredMapResult = DeclaredMap | MissingMap | undefined;
+
+interface ProfilePosition extends SourceLocation {
+  file: string;
+  scriptId?: number;
+}
+
+export interface MapLookupRequest {
+  file: string;
+  positions: GeneratedLocation[];
+  debug: boolean;
+}
+
+export type MapLookupResult =
+  | {locations: SourceLocation[]; cacheable: boolean}
+  | {missingMapFile: boolean; cacheable: boolean};
+
+export interface MapWorkerReply {
+  result: MapLookupResult;
+  diagnostics?: string[];
+}
 
 const readFile = fs.promises.readFile;
 
@@ -47,11 +103,15 @@ function createLimiter(concurrency: number) {
     });
   };
 }
+const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const MAP_EXT = '.map';
 const SCRIPT_PATTERN = /\.[cm]?js$/;
 const SIDECAR_PATTERN = /\.[cm]?js\.map$/;
-const MAX_CACHED_POSITIONS = 8_192;
-const MAX_CACHED_POSITION_TEXT = 1 << 20;
+const MAX_CACHE_ENTRIES = 8_192;
+const MAX_CACHED_TEXT = 1 << 20;
+const MAX_MAIN_THREAD_BYTES = 512 * 1024;
+const USE_WORKER = Symbol('large source map');
 
 function includeDirectory(root: string, name: string): boolean {
   return root !== '/proc' && name !== '.git' && name !== 'node_modules';
@@ -109,9 +169,17 @@ export function extractSourceMappingURL(content: string): string | undefined {
  * of one very long inline data: line; we fall back to a full file read in
  * that case.
  */
+export function readSourceMappingURL(
+  filePath: string,
+): Promise<string | undefined>;
+export function readSourceMappingURL(
+  filePath: string,
+  maxBytes: number | undefined,
+): Promise<string | typeof USE_WORKER | undefined>;
 export async function readSourceMappingURL(
   filePath: string,
-): Promise<string | undefined> {
+  maxBytes?: number,
+): Promise<string | typeof USE_WORKER | undefined> {
   const fd = await fs.promises.open(filePath, 'r');
   try {
     const {size} = await fd.stat();
@@ -119,8 +187,8 @@ export async function readSourceMappingURL(
 
     const tailSize = Math.min(ANNOTATION_TAIL_BYTES, size);
     const buf = Buffer.allocUnsafe(tailSize);
-    await fd.read(buf, 0, tailSize, size - tailSize);
-    const tail = buf.toString('utf8');
+    const {bytesRead} = await fd.read(buf, 0, tailSize, size - tailSize);
+    const tail = buf.toString('utf8', 0, bytesRead);
 
     // The last non-empty line is fully captured in the tail if and only if a
     // line terminator that precedes it also falls within the tail — i.e. the
@@ -140,7 +208,8 @@ export async function readSourceMappingURL(
       return extractSourceMappingURL(tail);
     }
 
-    const fullContent = await readFile(filePath, 'utf8');
+    if (maxBytes !== undefined && size > maxBytes) return USE_WORKER;
+    const fullContent = await fd.readFile('utf8');
     return extractSourceMappingURL(fullContent);
   } finally {
     await fd.close();
@@ -150,27 +219,6 @@ export async function readSourceMappingURL(
 function error(msg: string) {
   logger.debug(`Error: ${msg}`);
   return new Error(msg);
-}
-
-export interface MapInfoCompiled {
-  mapFileDir: string;
-  mapConsumer: sourceMap.RawSourceMap;
-}
-
-export interface GeneratedLocation {
-  file: string;
-  name?: string;
-  line: number;
-  column: number;
-}
-
-export interface SourceLocation {
-  file?: string;
-  name?: string;
-  line?: number;
-  column?: number;
-  /** True when the file declares a sourceMappingURL but the map could not be found. */
-  missingMapFile?: boolean;
 }
 
 export function isGeneratedLocation<T extends SourceLocation>(
@@ -183,26 +231,20 @@ export function isGeneratedLocation<T extends SourceLocation>(
   );
 }
 
-interface DeclaredMap {
-  mapDir: string;
-  content: string;
-}
-
-interface MissingMap {
-  missingMapFile: true;
-}
-
+function readDeclaredMap(
+  jsPath: string,
+  url: string,
+): Promise<DeclaredMapResult>;
+function readDeclaredMap(
+  jsPath: string,
+  url: string,
+  maxBytes: number | undefined,
+): Promise<DeclaredMapResult | typeof USE_WORKER>;
 async function readDeclaredMap(
   jsPath: string,
-): Promise<DeclaredMap | MissingMap | undefined> {
-  let url;
-  try {
-    url = await readSourceMappingURL(jsPath);
-  } catch {
-    return undefined;
-  }
-  if (!url) return undefined;
-
+  url: string,
+  maxBytes?: number,
+): Promise<DeclaredMapResult | typeof USE_WORKER> {
   const dir = path.dirname(jsPath);
   if (url.startsWith('data:')) {
     const comma = url.indexOf(',');
@@ -215,14 +257,71 @@ async function readDeclaredMap(
     return {mapDir: dir, content};
   }
 
-  const mapPath = path.resolve(dir, url);
+  const literalPath = path.resolve(dir, url);
+  const decodedPath = decodedMapPath(jsPath, url);
+  if (decodedPath !== undefined && decodedPath !== literalPath) {
+    const map = await readExternalMap(decodedPath, maxBytes);
+    if (map === USE_WORKER || !('missingMapFile' in map) || !map.definitive) {
+      return map;
+    }
+  }
+  return readExternalMap(literalPath, maxBytes);
+}
+
+function decodedMapPath(jsPath: string, url: string): string | undefined {
+  if (!url.includes('%') && !url.startsWith('file:')) return undefined;
   try {
-    return {
-      mapDir: path.dirname(mapPath),
-      content: await readFile(mapPath, 'utf8'),
-    };
+    const drivePath = path.isAbsolute(url) && /^[a-z]:/i.test(url);
+    const resolved = new URL(
+      drivePath ? `file:///${url}` : url,
+      pathToFileURL(jsPath),
+    );
+    return resolved.protocol === 'file:' ? fileURLToPath(resolved) : undefined;
   } catch {
-    return {missingMapFile: true};
+    // A literal filename may contain a percent sign.
+    return undefined;
+  }
+}
+
+async function readExternalMap(
+  mapPath: string,
+  maxBytes: number | undefined,
+): Promise<DeclaredMap | MissingMap | typeof USE_WORKER> {
+  try {
+    const content = await readMapFile(mapPath, maxBytes);
+    if (content === USE_WORKER) return USE_WORKER;
+    if (content === undefined) {
+      return {missingMapFile: true, definitive: true};
+    }
+    return {mapDir: path.dirname(mapPath), content};
+  } catch (error) {
+    return {missingMapFile: true, definitive: isMissingFileError(error)};
+  }
+}
+
+async function readMapFile(
+  file: string,
+  maxBytes: number | undefined,
+  sidecar = false,
+): Promise<string | typeof USE_WORKER | undefined> {
+  if (
+    sidecar &&
+    NO_FOLLOW === 0 &&
+    (await fs.promises.lstat(file)).isSymbolicLink()
+  ) {
+    return undefined;
+  }
+  const handle = await fs.promises.open(
+    file,
+    READ_FLAGS | (sidecar ? NO_FOLLOW : 0),
+  );
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) return undefined;
+    if (maxBytes !== undefined && stats.size > maxBytes) return USE_WORKER;
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
   }
 }
 
@@ -412,7 +511,15 @@ export class SourceMapper {
         limit(async () => {
           if (this.infoMap.has(jsPath)) return;
 
-          const map = await readDeclaredMap(jsPath);
+          let url;
+          try {
+            url = await readSourceMappingURL(jsPath);
+          } catch {
+            return;
+          }
+          if (url === undefined) return;
+
+          const map = await readDeclaredMap(jsPath, url);
           if (map === undefined) return;
           if ('missingMapFile' in map) {
             annotatedNotLoaded.add(jsPath);
@@ -565,15 +672,11 @@ function mapLocation(
 }
 
 async function forEachConcurrent<T>(
-  entries: Iterator<T> | AsyncIterator<T>,
+  entries: Iterator<T>,
   process: (entry: T) => Promise<void>,
 ): Promise<void> {
   async function worker() {
-    for (
-      let entry = await entries.next();
-      !entry.done;
-      entry = await entries.next()
-    ) {
+    for (let entry = entries.next(); !entry.done; entry = entries.next()) {
       await process(entry.value);
     }
   }
@@ -585,22 +688,18 @@ async function forEachConcurrent<T>(
   }
 }
 
-interface ProfilePosition extends SourceLocation {
-  file: string;
-  scriptId?: number;
-}
+const NO_MAP: SourceLocation = {};
+const MISSING_MAP: SourceLocation = {missingMapFile: true};
 
 /** Resolves positions for a single run without keeping decoded maps. */
 export class OnDemandSourceMapper {
   readonly #root: string;
   readonly #debug: boolean;
-  readonly #positions = new Map<
-    string,
-    {location: SourceLocation; size: number}
-  >();
-  #positionText = 0;
+  // File misses use absolute paths, disjoint from the length-prefixed position keys.
+  readonly #cache = new Map<string, {location: SourceLocation; size: number}>();
+  readonly #pending = new Map<string, Promise<void>>();
+  #cachedText = 0;
   #realRoot?: Promise<string | undefined>;
-  #fallbackIndex?: Promise<Map<string, string[]>>;
 
   constructor(searchDir: string, debug: boolean) {
     this.#root = path.resolve(searchDir);
@@ -620,7 +719,7 @@ export class OnDemandSourceMapper {
       if (!isGeneratedLocation(frame) || !path.isAbsolute(frame.file)) continue;
       const key = `${frame.file.length}:${frame.file}:${frame.scriptId}:${frame.line}:${frame.column}:${frame.name?.length}:${frame.name}`;
       keys[index] = key;
-      const cached = this.#positions.get(key);
+      const cached = this.#cache.get(key);
       if (cached !== undefined) {
         resolved[index] = cached.location;
       } else {
@@ -640,118 +739,110 @@ export class OnDemandSourceMapper {
       indices.push(index);
     }
 
-    await forEachConcurrent(byFile.entries(), async ([file, indices]) => {
-      if (!(await this.#canReadScript(file))) return;
-
-      let missingMapFile = false;
-      let failedMap = false;
-      try {
-        const declared = await readDeclaredMap(file);
-        if (declared !== undefined) {
-          if ('missingMapFile' in declared) {
-            missingMapFile = true;
-          } else {
-            const map = JSON.parse(declared.content) as sourceMap.RawSourceMap;
-            await this.#resolveFile(
-              map,
-              declared.mapDir,
-              frames,
-              indices,
-              resolved,
-            );
-            this.#cachePositions(frames, indices, keys, resolved);
-            return;
-          }
-        }
-      } catch (error) {
-        failedMap = true;
-        logger.debug(
-          () => `Failed to use sourceMappingURL for ${file}: ${error}`,
-        );
-      }
-
-      const trySidecar = async (sidecar: string) => {
-        try {
-          if (!(await fs.promises.lstat(sidecar)).isFile()) return false;
-          const map = parseSidecar(await readFile(sidecar, 'utf8'));
-          const [owner, adjacent] = generatedPaths(sidecar, map);
-          if (owner !== file && (adjacent !== file || (await exists(owner)))) {
-            return false;
-          }
-          await this.#resolveFile(
-            map,
-            path.dirname(sidecar),
-            frames,
-            indices,
-            resolved,
-          );
-          if (!failedMap) {
-            this.#cachePositions(frames, indices, keys, resolved);
-          }
-          return true;
-        } catch (error) {
-          if (!isNonFatalError(error)) {
-            failedMap = true;
-            logger.debug(
-              () => `Failed to load source map ${sidecar}: ${error}`,
-            );
-          }
-          return false;
-        }
-      };
-
-      const adjacent = file + MAP_EXT;
-      if (await trySidecar(adjacent)) return;
-
-      // A sidecar can claim a different generated file in its `file` field.
-      this.#fallbackIndex ??= this.#buildFallbackIndex();
-      const sidecars = (await this.#fallbackIndex).get(file);
-      if (sidecars !== undefined) {
-        for (const sidecar of sidecars) {
-          if (sidecar !== adjacent && (await trySidecar(sidecar))) return;
-        }
-      }
-
-      if (missingMapFile) {
-        for (const index of indices) {
-          resolved[index] = {...frames[index], missingMapFile: true};
-        }
-      }
-    });
+    await forEachConcurrent(byFile.entries(), ([file, indices]) =>
+      this.#resolveGroup(file, frames, indices, keys, resolved),
+    );
     return resolved;
   }
 
-  #cachePositions(
+  async #resolveGroup(
+    file: string,
     frames: readonly ProfilePosition[],
     indices: number[],
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
-  ): void {
-    for (const index of indices) {
-      const location = resolved[index];
-      if (location === undefined) continue;
-
-      const key = keys[index];
-      if (this.#positions.has(key)) continue;
-      const size =
-        key.length +
-        (location.file?.length ?? 0) +
-        (location.name?.length ?? 0);
-      if (size > MAX_CACHED_POSITION_TEXT) continue;
-
-      while (
-        this.#positions.size >= MAX_CACHED_POSITIONS ||
-        this.#positionText + size > MAX_CACHED_POSITION_TEXT
-      ) {
-        const [oldest, entry] = this.#positions.entries().next().value!;
-        this.#positions.delete(oldest);
-        this.#positionText -= entry.size;
+  ): Promise<void> {
+    for (;;) {
+      const absent = this.#cache.get(file);
+      if (absent !== undefined) {
+        if (absent.location.missingMapFile) {
+          markMissingMap(frames, indices, resolved);
+        }
+        return;
       }
-      // Visitors can retain the generated frame from a lookup with no segment.
-      const cached = location === frames[index] ? {...location} : location;
-      this.#positions.set(key, {location: cached, size});
-      this.#positionText += size;
+
+      if (indices.every(index => this.#cache.has(keys[index]))) {
+        for (const index of indices) {
+          resolved[index] = this.#cache.get(keys[index])!.location;
+        }
+        return;
+      }
+
+      const pending = this.#pending.get(file);
+      if (pending === undefined) break;
+      await pending;
     }
+
+    const pending = this.#readGroup(file, frames, indices, keys, resolved);
+    this.#pending.set(file, pending);
+    try {
+      await pending;
+    } finally {
+      this.#pending.delete(file);
+    }
+  }
+
+  async #readGroup(
+    file: string,
+    frames: readonly ProfilePosition[],
+    indices: number[],
+    keys: string[],
+    resolved: Array<SourceLocation | undefined>,
+  ): Promise<void> {
+    if (!(await this.#canReadScript(file))) return;
+
+    const request = {
+      file,
+      positions: indices.map(index => frames[index] as GeneratedLocation),
+      debug: this.#debug,
+    };
+    let result: MapLookupResult;
+    try {
+      const local = await lookupMapGroup(request, MAX_MAIN_THREAD_BYTES);
+      result = local === USE_WORKER ? await lookupInWorker(request) : local;
+    } catch (error) {
+      logger.debug(() => `Failed to resolve source map for ${file}: ${error}`);
+      return;
+    }
+
+    const {cacheable} = result;
+    if (!('locations' in result)) {
+      if (result.missingMapFile) markMissingMap(frames, indices, resolved);
+      if (cacheable)
+        this.#remember(file, result.missingMapFile ? MISSING_MAP : NO_MAP);
+      return;
+    }
+
+    for (let offset = 0; offset < indices.length; offset++) {
+      const index = indices[offset];
+      const location = result.locations[offset];
+      resolved[index] = location;
+      if (cacheable) {
+        // Visitors can retain the generated frame from a lookup with no segment.
+        this.#remember(
+          keys[index],
+          location === frames[index] ? {...location} : location,
+        );
+      }
+    }
+  }
+
+  #remember(key: string, location: SourceLocation): void {
+    if (this.#cache.has(key)) return;
+    const size =
+      key.length + (location.file?.length ?? 0) + (location.name?.length ?? 0);
+    if (size > MAX_CACHED_TEXT) return;
+
+    while (
+      this.#cache.size >= MAX_CACHE_ENTRIES ||
+      this.#cachedText + size > MAX_CACHED_TEXT
+    ) {
+      const [oldest, entry] = this.#cache.entries().next().value!;
+      this.#cache.delete(oldest);
+      this.#cachedText -= entry.size;
+    }
+    this.#cache.set(key, {location, size});
+    this.#cachedText += size;
   }
 
   async #canReadScript(file: string): Promise<boolean> {
@@ -790,79 +881,152 @@ export class OnDemandSourceMapper {
           () => `Failed to check source map script ${file}: ${error}`,
         );
       }
-      return false;
     }
-  }
-
-  async #buildFallbackIndex(): Promise<Map<string, string[]>> {
-    const index = new Map<string, string[]>();
-    const entries = walk(
-      this.#root,
-      filename => SIDECAR_PATTERN.test(filename),
-      includeDirectory,
-      false,
-    );
-    try {
-      await forEachConcurrent(entries, async mapPath => {
-        try {
-          const map = parseSidecar(await readFile(mapPath, 'utf8'));
-          for (const candidate of generatedPaths(mapPath, map)) {
-            if (!(await exists(candidate))) continue;
-            const paths = index.get(candidate);
-            if (paths === undefined) index.set(candidate, [mapPath]);
-            else paths.push(mapPath);
-            break;
-          }
-        } catch (error) {
-          logger.debug(() => `Failed to index source map ${mapPath}: ${error}`);
-        }
-      });
-    } catch (error) {
-      logger.debug(
-        () => `Failed to scan source map root ${this.#root}: ${error}`,
-      );
-      await entries.return(undefined);
-    }
-    return index;
-  }
-
-  async #resolveFile(
-    map: sourceMap.RawSourceMap | string,
-    mapDir: string,
-    frames: readonly SourceLocation[],
-    indices: number[],
-    resolved: Array<SourceLocation | undefined>,
-  ): Promise<void> {
-    const consumer = await createConsumer(map);
-    try {
-      for (const index of indices) {
-        resolved[index] = mapLocation(
-          consumer,
-          mapDir,
-          frames[index] as GeneratedLocation,
-          this.#debug,
-        );
-      }
-    } catch (error) {
-      for (const index of indices) resolved[index] = undefined;
-      throw error;
-    } finally {
-      consumer.destroy();
-    }
+    return false;
   }
 }
 
-async function exists(file: string): Promise<boolean> {
+export function lookupMapGroup(
+  request: MapLookupRequest,
+): Promise<MapLookupResult>;
+export function lookupMapGroup(
+  request: MapLookupRequest,
+  maxBytes: number,
+): Promise<MapLookupResult | typeof USE_WORKER>;
+export async function lookupMapGroup(
+  {file, positions, debug}: MapLookupRequest,
+  maxBytes?: number,
+): Promise<MapLookupResult | typeof USE_WORKER> {
+  let missingMapFile = false;
+  let cacheable = true;
   try {
-    await fs.promises.access(file, fs.constants.F_OK);
-    return true;
-  } catch {
-    return false;
+    const url = await readSourceMappingURL(file, maxBytes);
+    if (url === USE_WORKER) return USE_WORKER;
+    if (url !== undefined) {
+      const declared = await readDeclaredMap(file, url, maxBytes);
+      if (declared === USE_WORKER) return USE_WORKER;
+      if (declared === undefined) {
+        cacheable = false;
+      } else if ('missingMapFile' in declared) {
+        missingMapFile = true;
+        cacheable = declared.definitive;
+      } else {
+        const map = JSON.parse(declared.content) as sourceMap.RawSourceMap;
+        const locations = await mapPositions(
+          map,
+          declared.mapDir,
+          positions,
+          debug,
+        );
+        return {locations, cacheable: true};
+      }
+    }
+  } catch (error) {
+    cacheable = false;
+    logger.debug(() => `Failed to use sourceMappingURL for ${file}: ${error}`);
+  }
+
+  const sidecar = file + MAP_EXT;
+  try {
+    const content = await readMapFile(sidecar, maxBytes, true);
+    if (content === USE_WORKER) return USE_WORKER;
+    if (content !== undefined) {
+      const locations = await mapPositions(
+        parseSidecar(content),
+        path.dirname(sidecar),
+        positions,
+        debug,
+      );
+      return {locations, cacheable};
+    }
+  } catch (error) {
+    cacheable &&=
+      isMissingFileError(error) ||
+      (isErrnoException(error) && error.code === 'ELOOP');
+    if (!isNonFatalError(error)) {
+      logger.debug(() => `Failed to load source map ${sidecar}: ${error}`);
+    }
+  }
+  return {missingMapFile, cacheable};
+}
+
+async function mapPositions(
+  map: sourceMap.RawSourceMap | string,
+  mapDir: string,
+  positions: GeneratedLocation[],
+  debug: boolean,
+): Promise<SourceLocation[]> {
+  const consumer = await createConsumer(map);
+  try {
+    return positions.map(position =>
+      mapLocation(consumer, mapDir, position, debug),
+    );
+  } finally {
+    consumer.destroy();
+  }
+}
+
+let limitWorker: ReturnType<typeof createLimiter> | undefined;
+
+async function lookupInWorker(
+  request: MapLookupRequest,
+): Promise<MapLookupResult> {
+  limitWorker ??= createLimiter(1);
+  const {result, diagnostics} = await limitWorker(
+    () =>
+      new Promise<MapWorkerReply>((resolve, reject) => {
+        const worker = new Worker(
+          path.join(__dirname, 'source-map-worker.js'),
+          {
+            workerData: request,
+            execArgv: [],
+            env: {...process.env, NODE_OPTIONS: ''},
+          },
+        );
+        let reply: MapWorkerReply | undefined;
+        let error: unknown;
+        worker.once('message', (value: MapWorkerReply) => {
+          reply = value;
+        });
+        worker.once('error', failure => {
+          error = failure;
+        });
+        worker.once('exit', code => {
+          if (error !== undefined) {
+            reject(error);
+          } else if (code !== 0 || reply === undefined) {
+            reject(new Error(`Source map worker exited with code ${code}`));
+          } else {
+            resolve(reply);
+          }
+        });
+      }),
+  );
+  if (diagnostics !== undefined) {
+    for (const message of diagnostics) logger.debug(message);
+  }
+  return result;
+}
+
+function markMissingMap(
+  frames: readonly SourceLocation[],
+  indices: number[],
+  resolved: Array<SourceLocation | undefined>,
+): void {
+  for (const index of indices) {
+    resolved[index] = {...frames[index], missingMapFile: true};
   }
 }
 
 function isErrnoException(e: unknown): e is NodeJS.ErrnoException {
   return e instanceof Error && 'code' in e;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    isErrnoException(error) &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+  );
 }
 
 function isNonFatalError(error: unknown) {
@@ -879,7 +1043,6 @@ async function* walk(
   fileFilter = (filename: string) => true,
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   directoryFilter = (root: string, dirname: string) => true,
-  checkReadable = true,
 ): AsyncGenerator<string, void> {
   async function* walkRecursive(dir: string): AsyncIterable<string> {
     try {
@@ -888,7 +1051,7 @@ async function* walk(
         if (d.isDirectory() && directoryFilter(dir, d.name)) {
           yield* walkRecursive(entry);
         } else if (d.isFile() && fileFilter(d.name)) {
-          if (checkReadable) await fs.promises.access(entry, fs.constants.R_OK);
+          await fs.promises.access(entry, fs.constants.R_OK);
           yield entry;
         }
       }
