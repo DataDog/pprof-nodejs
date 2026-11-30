@@ -39,8 +39,8 @@ type Event = {frame: number} | {stack: number[]} | {sample: NormalizedSample};
 
 /**
  * Resolves maps on demand for captures from one profiling run. The search
- * directory is used for annotations and for sidecars found by name or by their
- * `file` field. Creating a mapper does not scan the directory.
+ * directory limits lookups to annotations and adjacent sidecars for sampled
+ * scripts. Recreate the mapper when the application's source maps change.
  */
 export class ProfileSourceMapper {
   readonly #mapper: OnDemandSourceMapper;

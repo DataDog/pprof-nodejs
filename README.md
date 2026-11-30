@@ -106,8 +106,10 @@ Install [`pprof`][npm-url] with `npm` or add to your `package.json`.
 
 Reuse one `ProfileSourceMapper` for the application directory during a
 profiling run. It reads source maps for scripts in sampled stacks inside that
-directory and skips `node_modules`, `.git`, and symlink entries. An annotation
-takes precedence over adjacent sidecars and sidecars found by their `file` field.
+directory and skips `node_modules`, `.git`, and symlink entries. It tries the
+script's `sourceMappingURL` first, then a sidecar named for the script (for
+example, `app.js.map`). Use `SourceMapper.loadDirectory()` for discovery by a
+map's `file` field.
 
 ```javascript
 const {ProfileSourceMapper, PprofProfileBuilder, time, encode} = require('@datadog/pprof');
@@ -129,8 +131,9 @@ Use `heap.capture()` in the same way after starting heap profiling. Call
 `prepare()` records labels and metadata synchronously. The returned capture
 can be visited once. If a map cannot be used, the profile keeps the generated
 locations.
-The mapper keeps a bounded set of resolved locations for later captures.
+The mapper caches resolved locations and missing maps within a shared limit.
 Create a new mapper when the application's source maps change.
+It reads files asynchronously and decodes large maps on a worker thread.
 
 [build-image]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml/badge.svg?branch=main
 [build-url]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml

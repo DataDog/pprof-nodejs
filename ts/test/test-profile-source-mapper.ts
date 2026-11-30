@@ -18,15 +18,21 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {setImmediate as nextTurn} from 'node:timers/promises';
+import {pathToFileURL} from 'node:url';
+import {Script} from 'node:vm';
+import workerThreads from 'node:worker_threads';
 
 import * as sinon from 'sinon';
 
 import {
   CapturedProfile,
+  heap,
   PprofProfileBuilder,
   ProfileSourceMapper,
   SourceMapper,
 } from '../src';
+import {logger} from '../src/logger';
 import {
   TimeProfileNormalizerOptions,
   visitTimeProfile,
@@ -83,7 +89,9 @@ describe('ProfileSourceMapper', () => {
   let root: string;
 
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'pprof-profile-maps-'));
+    root = fs.mkdtempSync(
+      path.join(fs.realpathSync(os.tmpdir()), 'pprof-profile-maps-'),
+    );
     sinon.stub(Date, 'now').returns(0);
   });
 
@@ -109,7 +117,9 @@ describe('ProfileSourceMapper', () => {
       '//# sourceMappingURL=missing.cjs.map\n',
     );
     const directoryReads = sinon.spy(fs.promises, 'opendir');
-    const scriptReads = sinon.spy(fs.promises, 'open');
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
     let label = 'at capture';
     const mapper = new ProfileSourceMapper(root);
     const pending = mapper.prepare(
@@ -156,21 +166,278 @@ describe('ProfileSourceMapper', () => {
     );
   });
 
-  it('finds a new adjacent sidecar after the fallback index was built', async () => {
+  it('leaves unrelated maps unread when a sampled script has no map', async () => {
+    const file = write('unmapped.cjs', '');
+    write('maps/alternate.cjs.map', map('source.ts', '../unmapped.cjs'));
+    const directoryReads = sinon.spy(fs.promises, 'opendir');
+    const output = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 1, 1]]))
+      .visit(output.visitor());
+    assert.ok(output.build().stringTable.strings.includes(file));
+    assert.equal(directoryReads.callCount, 0);
+    const eager = await SourceMapper.create([root]);
+    assert.equal(
+      eager.mappingInfo({file, line: 1, column: 1}).file,
+      path.join(root, 'maps/source.ts'),
+    );
+  });
+
+  it('uses the adjacent sidecar for the sampled file', async () => {
+    const file = write('app.js', '');
+    const other = write('other.js', '');
+    write('app.js.map', map('original.ts', 'other.js'));
+    const output = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 1, 1]]))
+      .visit(output.visitor());
+    const expected = path.join(root, 'original.ts');
+    assert.ok(output.build().stringTable.strings.includes(expected));
+    const eager = await SourceMapper.create([root]);
+    assert.equal(
+      eager.mappingInfo({file: other, line: 1, column: 1}).file,
+      expected,
+    );
+  });
+
+  it('caches a script without a map until the next mapper', async () => {
     const file = write('late.cjs', '');
     const mapper = new ProfileSourceMapper(root);
-    const directoryReads = sinon.spy(fs.promises, 'opendir');
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
     const before = new PprofProfileBuilder();
     await mapper.prepare(capture([[file, 1, 1]])).visit(before.visitor());
     assert.ok(before.build().stringTable.strings.includes(file));
 
     write('late.cjs.map', map('late.ts'));
+    const warm = new PprofProfileBuilder();
+    await mapper.prepare(capture([[file, 2, 1]])).visit(warm.visitor());
+    assert.ok(warm.build().stringTable.strings.includes(file));
+    assert.equal(scriptReads.callCount, 1);
+
     const after = new PprofProfileBuilder();
-    await mapper.prepare(capture([[file, 1, 1]])).visit(after.visitor());
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 2, 1]]))
+      .visit(after.visitor());
     assert.ok(
       after.build().stringTable.strings.includes(path.join(root, 'late.ts')),
     );
-    assert.equal(directoryReads.callCount, 1);
+    assert.equal(scriptReads.callCount, 2);
+  });
+
+  it('keeps a missing annotation marked on warm captures', async () => {
+    const file = write('missing.js', '//# sourceMappingURL=missing.map\n');
+    const mapper = new ProfileSourceMapper(root);
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
+    for (const line of [1, 2]) {
+      const builder = new PprofProfileBuilder();
+      assert.deepEqual(
+        await mapper
+          .prepare(capture([[file, line, 1]]))
+          .visit(builder.visitor()),
+        {hasMissingMapFiles: true},
+      );
+      assert.ok(builder.build().stringTable.strings.includes(file));
+    }
+    assert.equal(scriptReads.callCount, 1);
+  });
+
+  it('retries an unreadable annotation before caching a fallback', async () => {
+    const file = write('retry.js', '//# sourceMappingURL=original.map\n');
+    const annotated = write('original.map', map('original.ts'));
+    write('retry.js.map', map('fallback.ts'));
+    const open = sinon.stub(fs.promises, 'open').callThrough();
+    open
+      .withArgs(annotated)
+      .onFirstCall()
+      .rejects(
+        Object.assign(new Error('Temporary access failure'), {code: 'EACCES'}),
+      );
+    const mapper = new ProfileSourceMapper(root);
+
+    for (const expected of ['fallback.ts', 'original.ts', 'original.ts']) {
+      const builder = new PprofProfileBuilder();
+      await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
+      assert.ok(
+        builder.build().stringTable.strings.includes(path.join(root, expected)),
+      );
+    }
+    assert.equal(open.withArgs(annotated).callCount, 2);
+  });
+
+  it('shares a cold lookup between overlapping captures', async () => {
+    const file = write('bundle.js', '//# sourceMappingURL=bundle.js.map\n');
+    write('bundle.js.map', map('bundle.ts'));
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
+    const mapper = new ProfileSourceMapper(root);
+    const outputs = [new PprofProfileBuilder(), new PprofProfileBuilder()];
+    const profile = capture([[file, 1, 1]]);
+
+    await Promise.all(
+      outputs.map(output => mapper.prepare(profile).visit(output.visitor())),
+    );
+
+    assert.ok(
+      outputs[0]
+        .build()
+        .stringTable.strings.includes(path.join(root, 'bundle.ts')),
+    );
+    assert.deepEqual(outputs[0].build(), outputs[1].build());
+    assert.equal(scriptReads.callCount, 1);
+  });
+
+  it('maps a native heap capture with an encoded file URL', async () => {
+    const source =
+      '(function allocate() {\n' +
+      '  return Array.from({length: 10000}, (_, index) => ({index}));\n' +
+      '})\n//# sourceMappingURL=alloc.mjs.map\n';
+    const file = write('path with spaces/alloc.mjs', source);
+    write(
+      'path with spaces/alloc.mjs.map',
+      map('alloc.ts', undefined, 'AAAA;AAAA;AAAA'),
+    );
+    const allocate = new Script(source, {
+      filename: pathToFileURL(file).href,
+    }).runInThisContext() as () => Array<{index: number}>;
+
+    heap.start(256, 64);
+    try {
+      const retained = allocate();
+      const mapper = new ProfileSourceMapper(root);
+      const output = new PprofProfileBuilder();
+      await mapper.prepare(heap.capture()).visit(output.visitor());
+      assert.equal(retained.length, 10000);
+      assert.ok(
+        output
+          .build()
+          .stringTable.strings.includes(
+            path.join(root, 'path with spaces/alloc.ts'),
+          ),
+      );
+    } finally {
+      heap.stop();
+    }
+  });
+
+  for (const kind of [
+    'relative URL',
+    'file URL',
+    'absolute path',
+    'literal percent',
+  ] as const) {
+    it('resolves a map annotation using a ' + kind, async () => {
+      const dir = kind === 'literal percent' ? 'maps%20dir' : 'maps dir';
+      const sidecar = write(path.join(dir, 'app.map'), map('app.ts'));
+      let annotation = 'maps%20dir/app.map';
+      if (kind === 'file URL') {
+        annotation = pathToFileURL(sidecar).href;
+      } else if (kind === 'absolute path') {
+        annotation = encodeURI(sidecar.replaceAll(path.sep, '/'));
+      }
+      const file = write('app.js', '//# sourceMappingURL=' + annotation + '\n');
+      const output = new PprofProfileBuilder();
+      await new ProfileSourceMapper(root)
+        .prepare(capture([[file, 1, 1]]))
+        .visit(output.visitor());
+      const expected = path.join(root, dir, 'app.ts');
+      assert.ok(output.build().stringTable.strings.includes(expected));
+      const eager = await SourceMapper.create([root]);
+      assert.equal(
+        eager.mappingInfo({file, line: 1, column: 1}).file,
+        expected,
+      );
+    });
+  }
+
+  it('reads only the bounded tail of a large script with a small external map', async () => {
+    const file = write(
+      'large.js',
+      '// generated\n'.repeat(64 * 1024) + '//# sourceMappingURL=small.map\n',
+    );
+    write('small.map', map('original.ts'));
+    const workers = sinon.spy(workerThreads, 'Worker');
+    const output = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 1, 1]]))
+      .visit(output.visitor());
+    assert.ok(
+      output
+        .build()
+        .stringTable.strings.includes(path.join(root, 'original.ts')),
+    );
+    assert.equal(workers.callCount, 0);
+  });
+
+  for (const kind of ['annotated', 'adjacent', 'inline'] as const) {
+    it(`resolves a large ${kind} map without holding up another turn`, async () => {
+      const content = JSON.stringify({
+        version: 3,
+        sources: ['large.ts'],
+        names: [],
+        mappings: 'AAAA',
+        sourcesContent: ['// bundled\n'.repeat(64 * 1024)],
+      });
+      const annotation =
+        kind === 'inline'
+          ? 'data:application/json;base64,' +
+            Buffer.from(content).toString('base64')
+          : 'large.js.map';
+      const file = write(
+        'large.js',
+        kind === 'adjacent' ? '' : `//# sourceMappingURL=${annotation}\n`,
+      );
+      if (kind !== 'inline') write('large.js.map', content);
+
+      const scriptReads = sinon
+        .spy(fs.promises, 'open')
+        .withArgs(sinon.match(/\.[cm]?js$/));
+      const workers = sinon.spy(workerThreads, 'Worker');
+      const debug = sinon.spy(logger, 'debug');
+      const mapper = new ProfileSourceMapper(root, true);
+      const builder = new PprofProfileBuilder();
+      let done = false;
+      await Promise.all([
+        mapper
+          .prepare(capture([[file, 1, 1]]))
+          .visit(builder.visitor())
+          .then(() => {
+            done = true;
+          }),
+        nextTurn().then(() => assert.equal(done, false)),
+      ]);
+
+      assert.ok(
+        builder
+          .build()
+          .stringTable.strings.includes(path.join(root, 'large.ts')),
+      );
+      assert.equal(scriptReads.callCount, 1);
+      assert.equal(workers.callCount, 1);
+      const env = workers.firstCall.args[1]?.env;
+      assert.ok(typeof env === 'object' && env.NODE_OPTIONS === '');
+      assert.ok(debug.calledWithMatch('Source map lookup succeeded'));
+    });
+  }
+
+  it('reports a non-file annotation as missing after a worker lookup', async function () {
+    if (process.platform === 'win32') this.skip();
+    const file = write(
+      'large.js',
+      ' '.repeat(512 * 1024) + '//# sourceMappingURL=/dev/null\n',
+    );
+    const workers = sinon.spy(workerThreads, 'Worker');
+    const output = new PprofProfileBuilder();
+    const result = await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 1, 1]]))
+      .visit(output.visitor());
+    assert.deepEqual(result, {hasMissingMapFiles: true});
+    assert.equal(workers.callCount, 1);
+    assert.ok(output.build().stringTable.strings.includes(file));
   });
 
   const brokenMaps = [
@@ -243,31 +510,34 @@ describe('ProfileSourceMapper', () => {
   it('evicts resolved positions when their text exceeds the cache limit', async () => {
     const first = write('first.js', '//# sourceMappingURL=first.js.map\n');
     const second = write('second.js', '//# sourceMappingURL=second.js.map\n');
-    const original = `${'source'.repeat(100_000)}.ts`;
+    const third = write('third.js', '//# sourceMappingURL=third.js.map\n');
+    const original = `${'source'.repeat(60_000)}.ts`;
     write('first.js.map', map(original));
     write('second.js.map', map(original));
-    const scriptReads = sinon.spy(fs.promises, 'open');
+    write('third.js.map', map(original));
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
     const mapper = new ProfileSourceMapper(root);
 
-    for (const file of [first, second, first]) {
+    for (const file of [first, second, third, first]) {
       const builder = new PprofProfileBuilder();
       await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
       assert.ok(
         builder.build().stringTable.strings.includes(path.join(root, original)),
       );
     }
-    assert.equal(scriptReads.callCount, 3);
+    assert.equal(scriptReads.callCount, 4);
   });
 
-  it('matches eager output for fallback, inline and missing maps', async () => {
+  it('matches eager output for adjacent, inline and missing maps', async () => {
     const main = write('main.js', '//# sourceMappingURL=main.js.map\n');
-    const other = write('other.js', '');
-    write('main.js.map', map('shared.ts', 'other.js'));
-    const renamed = write(
-      'renamed.mjs',
+    write('main.js.map', map('main.ts'));
+    const fallback = write(
+      'fallback.mjs',
       '//# sourceMappingURL=missing.mjs.map\n',
     );
-    write('maps/name.js.map', map('../renamed.ts', '../renamed.mjs'));
+    write('fallback.mjs.map', map('fallback.ts'));
     const adjacent = write('adjacent.js', '');
     write('adjacent.js.map', map('adjacent.ts', '../missing/adjacent.js'));
     const inline = write(
@@ -281,8 +551,7 @@ describe('ProfileSourceMapper', () => {
     const files: Array<[string, number, number]> = [
       [main, 1, 1],
       [main, 2, 1],
-      [other, 1, 2],
-      [`file://${renamed}`, 1, 3],
+      [pathToFileURL(fallback).href, 1, 3],
       [inline, 2, 4],
       [missing, 1, 5],
       [write('plain.js', ''), 1, 6],
@@ -308,7 +577,7 @@ describe('ProfileSourceMapper', () => {
     ]);
     assert.deepEqual(output.build(), eager.build());
     assert.deepEqual(second.build(), eager.build());
-    assert.equal(directoryReads.callCount, 2);
+    assert.equal(directoryReads.callCount, 0);
   });
 
   it('keeps generated positions for malformed maps and excluded scripts', async () => {
