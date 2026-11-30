@@ -31,6 +31,7 @@ import {
   HeapProfileNormalizerOptions,
   ProfileVisitor,
   SampleLabel,
+  SampleLabelValue,
   SampleType,
   TimeProfileNormalizerOptions,
   visitHeapProfile,
@@ -190,7 +191,7 @@ function createPprofVisitor(
   const packColumns = columnNumbers === 'pack';
   const emitColumns = columnNumbers === 'emit';
   let labelCaches:
-    | Map<string, {keyIndex: number; labels: Map<number, Label>}>
+    | Map<string, {keyIndex: number; labels: Map<SampleLabelValue, Label>}>
     | undefined;
   for (const key of lowCardinalityLabels) {
     labelCaches ??= new Map();
@@ -312,19 +313,17 @@ function createPprofVisitor(
       const [key, value] = sampleLabels[i];
       const cache = labelCaches?.get(key);
       const keyIndex = cache?.keyIndex ?? stringTable.dedup(key);
-      const isString = typeof value === 'string';
-      const str = isString ? stringTable.dedup(value) : 0;
-      const num = isString ? 0 : value || 0;
-      const cached = cache?.labels.get(str);
-      if (cached?.num === num) {
-        labels[i] = cached;
-      } else {
-        const label = new Label({key: keyIndex, str, num});
-        if (cache !== undefined && cached === undefined) {
-          cache.labels.set(str, label);
-        }
-        labels[i] = label;
+      // Empty strings and zero-valued labels encode the same fields.
+      const labelValue = value || 0;
+      let label = cache?.labels.get(labelValue);
+      if (label === undefined) {
+        const isString = typeof labelValue === 'string';
+        const str = isString ? stringTable.dedup(labelValue) : 0;
+        const num = isString ? 0 : labelValue;
+        label = new Label({key: keyIndex, str, num});
+        cache?.labels.set(labelValue, label);
       }
+      labels[i] = label;
     }
     return labels;
   }
