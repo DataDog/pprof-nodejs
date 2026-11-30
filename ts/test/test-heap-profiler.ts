@@ -534,6 +534,8 @@ describe('OOMMonitoring', () => {
           '--expose-gc',
           '--max-old-space-size=64',
           '--max-semi-space-size=4',
+          // V8 can grant and restore an early extension in the same GC.
+          '--no-detect-ineffective-gcs-near-heap-limit',
         ],
         silent: true,
       },
