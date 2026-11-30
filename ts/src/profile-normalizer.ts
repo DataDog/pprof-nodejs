@@ -27,7 +27,7 @@
  */
 
 import {
-  GeneratedLocation,
+  isGeneratedLocation,
   SourceLocation,
   SourceMapper,
 } from './sourcemapper/sourcemapper';
@@ -211,14 +211,12 @@ interface Entry<T extends ProfileNode> {
   parentStack: number;
 }
 
-function isGeneratedLocation(
-  location: SourceLocation,
-): location is GeneratedLocation {
-  return (
-    location.column !== undefined &&
-    location.line !== undefined &&
-    location.line > 0
-  );
+export function mappedFrameKey(
+  scriptId: number | undefined,
+  loc: SourceLocation,
+  file: string,
+): string {
+  return `${scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`;
 }
 
 /**
@@ -417,7 +415,7 @@ function visitTree<T extends ProfileNode>(
     // resolved file is part of that: after source mapping, one script can map
     // to several original files. The file's length makes the key unambiguous.
     const keyStr = mapped
-      ? `${node.scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`
+      ? mappedFrameKey(node.scriptId, loc, file)
       : undefined;
     let index =
       keyStr === undefined ? undefined : frameIndexByIdentity.get(keyStr);

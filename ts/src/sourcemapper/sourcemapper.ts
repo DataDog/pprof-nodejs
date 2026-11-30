@@ -48,6 +48,14 @@ function createLimiter(concurrency: number) {
   };
 }
 const MAP_EXT = '.map';
+const SCRIPT_PATTERN = /\.[cm]?js$/;
+const SIDECAR_PATTERN = /\.[cm]?js\.map$/;
+const MAX_CACHED_POSITIONS = 8_192;
+const MAX_CACHED_POSITION_TEXT = 1 << 20;
+
+function includeDirectory(root: string, name: string): boolean {
+  return root !== '/proc' && name !== '.git' && name !== 'node_modules';
+}
 
 // Per TC39 ECMA-426 §11.1.2.1 JavaScriptExtractSourceMapURL (without parsing):
 // https://tc39.es/ecma426/#sec-linking-inline
@@ -165,6 +173,88 @@ export interface SourceLocation {
   missingMapFile?: boolean;
 }
 
+export function isGeneratedLocation<T extends SourceLocation>(
+  location: T,
+): location is T & GeneratedLocation {
+  return (
+    location.column !== undefined &&
+    location.line !== undefined &&
+    location.line > 0
+  );
+}
+
+interface DeclaredMap {
+  mapDir: string;
+  content: string;
+}
+
+interface MissingMap {
+  missingMapFile: true;
+}
+
+async function readDeclaredMap(
+  jsPath: string,
+): Promise<DeclaredMap | MissingMap | undefined> {
+  let url;
+  try {
+    url = await readSourceMappingURL(jsPath);
+  } catch {
+    return undefined;
+  }
+  if (!url) return undefined;
+
+  const dir = path.dirname(jsPath);
+  if (url.startsWith('data:')) {
+    const comma = url.indexOf(',');
+    if (comma === -1) return undefined;
+
+    const data = url.slice(comma + 1);
+    const content = url.slice(0, comma).endsWith(';base64')
+      ? Buffer.from(data, 'base64').toString()
+      : decodeURIComponent(data);
+    return {mapDir: dir, content};
+  }
+
+  const mapPath = path.resolve(dir, url);
+  try {
+    return {
+      mapDir: path.dirname(mapPath),
+      content: await readFile(mapPath, 'utf8'),
+    };
+  } catch {
+    return {missingMapFile: true};
+  }
+}
+
+function parseSidecar(contents: string): sourceMap.RawSourceMap | string {
+  try {
+    return (JSON.parse(contents) as sourceMap.RawSourceMap | null) ?? contents;
+  } catch {
+    // The consumer also accepts maps with an XSSI prefix.
+    return contents;
+  }
+}
+
+function generatedPaths(
+  mapPath: string,
+  map: sourceMap.RawSourceMap | string,
+): string[] {
+  const dir = path.dirname(mapPath);
+  const adjacent = path.resolve(dir, path.basename(mapPath, MAP_EXT));
+  const declared =
+    typeof map !== 'string' && typeof map.file === 'string' && map.file
+      ? path.resolve(dir, map.file)
+      : adjacent;
+  // Some webpack maps name a generated path that does not exist.
+  return declared === adjacent ? [adjacent] : [declared, adjacent];
+}
+
+async function createConsumer(
+  map: sourceMap.RawSourceMap | string,
+): Promise<sourceMap.SourceMapConsumer> {
+  return new sourceMap.SourceMapConsumer(map as sourceMap.RawSourceMap);
+}
+
 /**
  * @param {!Map} infoMap The map that maps input source files to
  *  SourceMapConsumer objects that are used to calculate mapping information
@@ -191,51 +281,12 @@ async function processSourceMap(
     throw error('Could not read source map file ' + mapPath + ': ' + e);
   }
 
-  /* If the source map file defines a "file" attribute, use it as
-   * the output file where the path is relative to the directory
-   * containing the map file.  Otherwise, use the name of the output
-   * file (with the .map extension removed) as the output file.
-
-   * With nextjs/webpack, when there are subdirectories in `pages` directory,
-   * the generated source maps do not reference correctly the generated files
-   * in their `file` property.
-   * For example if the generated file / source maps have paths:
-   * <root>/pages/sub/foo.js(.map)
-   * foo.js.map will have ../pages/sub/foo.js as `file` property instead of
-   * ../../pages/sub/foo.js
-   * To workaround this, check first if file referenced in `file` property
-   * exists and if it does not, check if generated file exists alongside the
-   * source map file.
-   */
   const dir = path.dirname(mapPath);
-
-  // Parse JSON once: extract the `file` property for early-exit checks and
-  // reuse the parsed object when constructing SourceMapConsumer (avoids a
-  // second parse inside the library).
-  let parsedMap: sourceMap.RawSourceMap | undefined;
-  let rawFile: string | undefined;
-  try {
-    parsedMap = JSON.parse(contents) as sourceMap.RawSourceMap;
-    rawFile = parsedMap.file;
-  } catch {
-    // Will fail again below when creating SourceMapConsumer; let that throw.
-  }
-
-  const generatedPathCandidates: string[] = [];
-  if (rawFile) {
-    generatedPathCandidates.push(path.resolve(dir, rawFile));
-  }
-  const samePath = path.resolve(dir, path.basename(mapPath, MAP_EXT));
-  if (
-    generatedPathCandidates.length === 0 ||
-    generatedPathCandidates[0] !== samePath
-  ) {
-    generatedPathCandidates.push(samePath);
-  }
+  const map = parseSidecar(contents);
 
   // Find the first candidate that exists and hasn't been loaded already.
   let targetPath: string | undefined;
-  for (const candidate of generatedPathCandidates) {
+  for (const candidate of generatedPaths(mapPath, map)) {
     if (infoMap.has(candidate)) {
       // Already loaded via sourceMappingURL annotation; skip this map file.
       if (debug) {
@@ -263,14 +314,9 @@ async function processSourceMap(
     return;
   }
 
-  let consumer: sourceMap.RawSourceMap;
+  let consumer: sourceMap.SourceMapConsumer;
   try {
-    // TODO: Determine how to reconsile the type conflict where `consumer`
-    //       is constructed as a SourceMapConsumer but is used as a
-    //       RawSourceMap.
-    consumer = (await new sourceMap.SourceMapConsumer(
-      (parsedMap ?? contents) as {} as sourceMap.RawSourceMap,
-    )) as {} as sourceMap.RawSourceMap;
+    consumer = await createConsumer(map);
   } catch (e) {
     throw error(
       'An error occurred while reading the ' +
@@ -281,7 +327,10 @@ async function processSourceMap(
     );
   }
 
-  infoMap.set(targetPath, {mapFileDir: dir, mapConsumer: consumer});
+  infoMap.set(targetPath, {
+    mapFileDir: dir,
+    mapConsumer: consumer as unknown as sourceMap.RawSourceMap,
+  });
   if (debug) {
     logger.debug(`Loaded source map for ${targetPath} => ${mapPath}`);
   }
@@ -336,9 +385,8 @@ export class SourceMapper {
     for await (const entry of walk(
       searchDir,
       filename =>
-        /\.[cm]?js$/.test(filename) || /\.[cm]?js\.map$/.test(filename),
-      (root, dirname) =>
-        root !== '/proc' && dirname !== '.git' && dirname !== 'node_modules',
+        SCRIPT_PATTERN.test(filename) || SIDECAR_PATTERN.test(filename),
+      includeDirectory,
     )) {
       if (entry.endsWith(MAP_EXT)) {
         mapFiles.push(entry);
@@ -364,47 +412,12 @@ export class SourceMapper {
         limit(async () => {
           if (this.infoMap.has(jsPath)) return;
 
-          let url: string | undefined;
-          try {
-            url = await readSourceMappingURL(jsPath);
-          } catch {
-            return;
-          }
-          if (!url) return;
-
-          if (url.startsWith('data:')) {
-            // Inline source map data URL. Handles both:
-            //   data:application/json;base64,<b64>
-            //   data:application/json;charset=utf-8;base64,<b64>
-            //   data:application/json,<urlencoded>  (and other non-base64 forms)
-            const commaIdx = url.indexOf(',');
-            if (commaIdx !== -1) {
-              const meta = url.slice(0, commaIdx);
-              const data = url.slice(commaIdx + 1);
-              const mapContent = meta.endsWith(';base64')
-                ? Buffer.from(data, 'base64').toString()
-                : decodeURIComponent(data);
-              await this.loadMapContent(
-                jsPath,
-                mapContent,
-                path.dirname(jsPath),
-              );
-            }
-            // If the data URL is malformed (no comma), skip silently — not a
-            // missing map file, just an unreadable inline annotation.
+          const map = await readDeclaredMap(jsPath);
+          if (map === undefined) return;
+          if ('missingMapFile' in map) {
+            annotatedNotLoaded.add(jsPath);
           } else {
-            const mapPath = path.resolve(path.dirname(jsPath), url);
-            try {
-              const mapContent = await readFile(mapPath, 'utf8');
-              await this.loadMapContent(
-                jsPath,
-                mapContent,
-                path.dirname(mapPath),
-              );
-            } catch {
-              // Map file doesn't exist or is unreadable; fall through to Phase 2.
-              annotatedNotLoaded.add(jsPath);
-            }
+            await this.loadMapContent(jsPath, map.content, map.mapDir);
           }
         }),
       ),
@@ -433,10 +446,11 @@ export class SourceMapper {
   ): Promise<void> {
     try {
       const parsedMap = JSON.parse(mapContent) as sourceMap.RawSourceMap;
-      const consumer = (await new sourceMap.SourceMapConsumer(
-        parsedMap,
-      )) as {} as sourceMap.RawSourceMap;
-      this.infoMap.set(jsPath, {mapFileDir: mapDir, mapConsumer: consumer});
+      const consumer = await createConsumer(parsedMap);
+      this.infoMap.set(jsPath, {
+        mapFileDir: mapDir,
+        mapConsumer: consumer as unknown as sourceMap.RawSourceMap,
+      });
       if (this.debug) {
         logger.debug(`Loaded source map for ${jsPath} via sourceMappingURL`);
       }
@@ -496,47 +510,354 @@ export class SourceMapper {
       return location;
     }
 
-    const column = location.column > 0 ? location.column - 1 : 0;
+    return mapLocation(
+      entry.mapConsumer as unknown as sourceMap.SourceMapConsumer,
+      entry.mapFileDir,
+      location,
+      this.debug,
+    );
+  }
+}
 
-    // TODO: Determine how to remove the explicit cast here.
-    const consumer: sourceMap.SourceMapConsumer =
-      entry.mapConsumer as {} as sourceMap.SourceMapConsumer;
+function mapLocation(
+  consumer: sourceMap.SourceMapConsumer,
+  mapDir: string,
+  location: GeneratedLocation,
+  debug: boolean,
+): SourceLocation {
+  const column = location.column > 0 ? location.column - 1 : 0;
 
-    // When column is 0, we don't have real column info (e.g., from V8's LineTick
-    // which only provides line numbers). Use LEAST_UPPER_BOUND to find the first
-    // mapping on this line instead of failing because there's nothing at column 0.
-    const bias =
-      column === 0
-        ? sourceMap.SourceMapConsumer.LEAST_UPPER_BOUND
-        : sourceMap.SourceMapConsumer.GREATEST_LOWER_BOUND;
+  // When column is 0, we don't have real column info (e.g., from V8's LineTick
+  // which only provides line numbers). Use LEAST_UPPER_BOUND to find the first
+  // mapping on this line instead of failing because there's nothing at column 0.
+  const bias =
+    column === 0
+      ? sourceMap.SourceMapConsumer.LEAST_UPPER_BOUND
+      : sourceMap.SourceMapConsumer.GREATEST_LOWER_BOUND;
 
-    const pos = consumer.originalPositionFor({
-      line: location.line,
-      column,
-      bias,
-    });
-    if (pos.source === null) {
-      if (this.debug) {
-        logger.debug(
-          `Source map lookup failed for ${location.name}(${location.file}:${location.line}:${location.column})`,
-        );
-      }
-      return location;
-    }
-
-    const loc = {
-      file: path.resolve(entry.mapFileDir, pos.source),
-      line: pos.line || undefined,
-      name: pos.name || location.name,
-      column: pos.column === null ? undefined : pos.column + 1, // convert column back to 1-based
-    };
-
-    if (this.debug) {
+  const pos = consumer.originalPositionFor({
+    line: location.line,
+    column,
+    bias,
+  });
+  if (pos.source === null) {
+    if (debug) {
       logger.debug(
-        `Source map lookup succeeded for ${location.name}(${location.file}:${location.line}:${location.column}) => ${loc.name}(${loc.file}:${loc.line}:${loc.column})`,
+        `Source map lookup failed for ${location.name}(${location.file}:${location.line}:${location.column})`,
       );
     }
-    return loc;
+    return location;
+  }
+
+  const loc = {
+    file: path.resolve(mapDir, pos.source),
+    line: pos.line || undefined,
+    name: pos.name || location.name,
+    column: pos.column === null ? undefined : pos.column + 1, // convert column back to 1-based
+  };
+
+  if (debug) {
+    logger.debug(
+      `Source map lookup succeeded for ${location.name}(${location.file}:${location.line}:${location.column}) => ${loc.name}(${loc.file}:${loc.line}:${loc.column})`,
+    );
+  }
+  return loc;
+}
+
+async function forEachConcurrent<T>(
+  entries: Iterator<T> | AsyncIterator<T>,
+  process: (entry: T) => Promise<void>,
+): Promise<void> {
+  async function worker() {
+    for (
+      let entry = await entries.next();
+      !entry.done;
+      entry = await entries.next()
+    ) {
+      await process(entry.value);
+    }
+  }
+  const results = await Promise.allSettled(
+    Array.from({length: CONCURRENCY}, worker),
+  );
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
+  }
+}
+
+interface ProfilePosition extends SourceLocation {
+  file: string;
+  scriptId?: number;
+}
+
+/** Resolves positions for a single run without keeping decoded maps. */
+export class OnDemandSourceMapper {
+  readonly #root: string;
+  readonly #debug: boolean;
+  readonly #positions = new Map<
+    string,
+    {location: SourceLocation; size: number}
+  >();
+  #positionText = 0;
+  #realRoot?: Promise<string | undefined>;
+  #fallbackIndex?: Promise<Map<string, string[]>>;
+
+  constructor(searchDir: string, debug: boolean) {
+    this.#root = path.resolve(searchDir);
+    this.#debug = debug;
+  }
+
+  async resolve(
+    frames: readonly ProfilePosition[],
+    usedFrames: readonly boolean[],
+  ): Promise<Array<SourceLocation | undefined>> {
+    const byFile = new Map<string, number[]>();
+    const resolved = new Array<SourceLocation | undefined>(frames.length);
+    const keys: string[] = [];
+    for (let index = 0; index < frames.length; index++) {
+      if (!usedFrames[index]) continue;
+      const frame = frames[index];
+      if (!isGeneratedLocation(frame) || !path.isAbsolute(frame.file)) continue;
+      const key = `${frame.file.length}:${frame.file}:${frame.scriptId}:${frame.line}:${frame.column}:${frame.name?.length}:${frame.name}`;
+      keys[index] = key;
+      const cached = this.#positions.get(key);
+      if (cached !== undefined) {
+        resolved[index] = cached.location;
+      } else {
+        const file = path.normalize(frame.file);
+        if (!byFile.has(file)) byFile.set(file, []);
+      }
+    }
+    if (byFile.size === 0) return resolved;
+
+    // A map can fail on a single requested position. When a file has a
+    // cache miss, resolve its whole group so fallback applies to every frame.
+    for (let index = 0; index < keys.length; index++) {
+      if (keys[index] === undefined) continue;
+      const indices = byFile.get(path.normalize(frames[index].file));
+      if (indices === undefined) continue;
+      resolved[index] = undefined;
+      indices.push(index);
+    }
+
+    await forEachConcurrent(byFile.entries(), async ([file, indices]) => {
+      if (!(await this.#canReadScript(file))) return;
+
+      let missingMapFile = false;
+      let failedMap = false;
+      try {
+        const declared = await readDeclaredMap(file);
+        if (declared !== undefined) {
+          if ('missingMapFile' in declared) {
+            missingMapFile = true;
+          } else {
+            const map = JSON.parse(declared.content) as sourceMap.RawSourceMap;
+            await this.#resolveFile(
+              map,
+              declared.mapDir,
+              frames,
+              indices,
+              resolved,
+            );
+            this.#cachePositions(frames, indices, keys, resolved);
+            return;
+          }
+        }
+      } catch (error) {
+        failedMap = true;
+        logger.debug(
+          () => `Failed to use sourceMappingURL for ${file}: ${error}`,
+        );
+      }
+
+      const trySidecar = async (sidecar: string) => {
+        try {
+          if (!(await fs.promises.lstat(sidecar)).isFile()) return false;
+          const map = parseSidecar(await readFile(sidecar, 'utf8'));
+          const [owner, adjacent] = generatedPaths(sidecar, map);
+          if (owner !== file && (adjacent !== file || (await exists(owner)))) {
+            return false;
+          }
+          await this.#resolveFile(
+            map,
+            path.dirname(sidecar),
+            frames,
+            indices,
+            resolved,
+          );
+          if (!failedMap) {
+            this.#cachePositions(frames, indices, keys, resolved);
+          }
+          return true;
+        } catch (error) {
+          if (!isNonFatalError(error)) {
+            failedMap = true;
+            logger.debug(
+              () => `Failed to load source map ${sidecar}: ${error}`,
+            );
+          }
+          return false;
+        }
+      };
+
+      const adjacent = file + MAP_EXT;
+      if (await trySidecar(adjacent)) return;
+
+      // A sidecar can claim a different generated file in its `file` field.
+      this.#fallbackIndex ??= this.#buildFallbackIndex();
+      const sidecars = (await this.#fallbackIndex).get(file);
+      if (sidecars !== undefined) {
+        for (const sidecar of sidecars) {
+          if (sidecar !== adjacent && (await trySidecar(sidecar))) return;
+        }
+      }
+
+      if (missingMapFile) {
+        for (const index of indices) {
+          resolved[index] = {...frames[index], missingMapFile: true};
+        }
+      }
+    });
+    return resolved;
+  }
+
+  #cachePositions(
+    frames: readonly ProfilePosition[],
+    indices: number[],
+    keys: string[],
+    resolved: Array<SourceLocation | undefined>,
+  ): void {
+    for (const index of indices) {
+      const location = resolved[index];
+      if (location === undefined) continue;
+
+      const key = keys[index];
+      if (this.#positions.has(key)) continue;
+      const size =
+        key.length +
+        (location.file?.length ?? 0) +
+        (location.name?.length ?? 0);
+      if (size > MAX_CACHED_POSITION_TEXT) continue;
+
+      while (
+        this.#positions.size >= MAX_CACHED_POSITIONS ||
+        this.#positionText + size > MAX_CACHED_POSITION_TEXT
+      ) {
+        const [oldest, entry] = this.#positions.entries().next().value!;
+        this.#positions.delete(oldest);
+        this.#positionText -= entry.size;
+      }
+      // Visitors can retain the generated frame from a lookup with no segment.
+      const cached = location === frames[index] ? {...location} : location;
+      this.#positions.set(key, {location: cached, size});
+      this.#positionText += size;
+    }
+  }
+
+  async #canReadScript(file: string): Promise<boolean> {
+    if (!SCRIPT_PATTERN.test(file)) return false;
+
+    const relative = path.relative(this.#root, file);
+    if (
+      path.isAbsolute(relative) ||
+      relative === '..' ||
+      relative.startsWith(`..${path.sep}`) ||
+      file.startsWith('/proc/') ||
+      relative.split(path.sep).some(name => !includeDirectory(this.#root, name))
+    ) {
+      return false;
+    }
+
+    try {
+      this.#realRoot ??= fs.promises.realpath(this.#root).catch(error => {
+        logger.debug(
+          () => `Failed to resolve source map root ${this.#root}: ${error}`,
+        );
+        return undefined;
+      });
+      const root = await this.#realRoot;
+      if (root === undefined) return false;
+      // Walking the source tree ignores symlink entries. A sampled path must
+      // not cause a read of a script that the directory walk would skip.
+      const realFile = await fs.promises.realpath(file);
+      return (
+        realFile === path.join(root, relative) &&
+        (await fs.promises.stat(file)).isFile()
+      );
+    } catch (error) {
+      if (!isNonFatalError(error)) {
+        logger.debug(
+          () => `Failed to check source map script ${file}: ${error}`,
+        );
+      }
+      return false;
+    }
+  }
+
+  async #buildFallbackIndex(): Promise<Map<string, string[]>> {
+    const index = new Map<string, string[]>();
+    const entries = walk(
+      this.#root,
+      filename => SIDECAR_PATTERN.test(filename),
+      includeDirectory,
+      false,
+    );
+    try {
+      await forEachConcurrent(entries, async mapPath => {
+        try {
+          const map = parseSidecar(await readFile(mapPath, 'utf8'));
+          for (const candidate of generatedPaths(mapPath, map)) {
+            if (!(await exists(candidate))) continue;
+            const paths = index.get(candidate);
+            if (paths === undefined) index.set(candidate, [mapPath]);
+            else paths.push(mapPath);
+            break;
+          }
+        } catch (error) {
+          logger.debug(() => `Failed to index source map ${mapPath}: ${error}`);
+        }
+      });
+    } catch (error) {
+      logger.debug(
+        () => `Failed to scan source map root ${this.#root}: ${error}`,
+      );
+      await entries.return(undefined);
+    }
+    return index;
+  }
+
+  async #resolveFile(
+    map: sourceMap.RawSourceMap | string,
+    mapDir: string,
+    frames: readonly SourceLocation[],
+    indices: number[],
+    resolved: Array<SourceLocation | undefined>,
+  ): Promise<void> {
+    const consumer = await createConsumer(map);
+    try {
+      for (const index of indices) {
+        resolved[index] = mapLocation(
+          consumer,
+          mapDir,
+          frames[index] as GeneratedLocation,
+          this.#debug,
+        );
+      }
+    } catch (error) {
+      for (const index of indices) resolved[index] = undefined;
+      throw error;
+    } finally {
+      consumer.destroy();
+    }
+  }
+}
+
+async function exists(file: string): Promise<boolean> {
+  try {
+    await fs.promises.access(file, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -558,7 +879,8 @@ async function* walk(
   fileFilter = (filename: string) => true,
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   directoryFilter = (root: string, dirname: string) => true,
-): AsyncIterable<string> {
+  checkReadable = true,
+): AsyncGenerator<string, void> {
   async function* walkRecursive(dir: string): AsyncIterable<string> {
     try {
       for await (const d of await fs.promises.opendir(dir)) {
@@ -566,8 +888,7 @@ async function* walk(
         if (d.isDirectory() && directoryFilter(dir, d.name)) {
           yield* walkRecursive(entry);
         } else if (d.isFile() && fileFilter(d.name)) {
-          // check that the file is readable
-          await fs.promises.access(entry, fs.constants.R_OK);
+          if (checkReadable) await fs.promises.access(entry, fs.constants.R_OK);
           yield entry;
         }
       }

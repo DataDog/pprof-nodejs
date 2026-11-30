@@ -59,6 +59,10 @@ export {TimeProfileCaptureOptions} from './time-profiler';
 
 export {encode, encodeSync} from './profile-encoder';
 export {SourceMapper} from './sourcemapper/sourcemapper';
+export {
+  ProfileSourceMapper,
+  SourceMappedProfile,
+} from './profile-source-mapper';
 export {setLogger} from './logger';
 export {getNativeThreadId} from './time-profiler';
 
