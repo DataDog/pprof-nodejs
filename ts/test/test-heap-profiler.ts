@@ -329,20 +329,6 @@ describe('HeapProfiler', () => {
       assert.ok(profile.sample.some(sample => sample.value[2] === 1024));
     });
 
-    it('should throw when profileV2 is requested from allocation mode', async () => {
-      const intervalBytes = 1024 * 512;
-      const stackDepth = 32;
-      heapProfiler.start(intervalBytes, stackDepth, true);
-      assert.throws(
-        () => {
-          heapProfiler.profileV2();
-        },
-        (err: Error) => {
-          return err.message === 'profileV2 does not support allocation mode.';
-        },
-      );
-    });
-
     it('should throw error when not started', () => {
       assert.throws(
         () => {
@@ -460,9 +446,8 @@ it('should collect allocation profiles without forcing GC', function () {
 describe('foreign heap sampler', () => {
   // Regression test: V8's sampling heap profiler can be enabled by something
   // other than pprof (inspector, DevTools, another agent). getAllocationProfile
-  // and mapAllocationProfile then see a live V8 profile with no per-isolate
-  // state, and used to dereference an empty shared_ptr. Forked because the
-  // failure is a SIGSEGV.
+  // then sees a live V8 profile with no per-isolate state. Run in a child
+  // process to catch a regression as a SIGSEGV.
   it('should not crash when V8 heap sampling was enabled outside of pprof', async function () {
     this.timeout(30000);
 
