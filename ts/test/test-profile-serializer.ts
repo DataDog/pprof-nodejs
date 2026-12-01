@@ -17,12 +17,14 @@ import * as sinon from 'sinon';
 import * as tmp from 'tmp';
 
 import {
-  NON_JS_THREADS_FUNCTION_NAME,
   PprofProfileBuilder,
   serializeHeapProfile,
   serializeTimeProfile,
 } from '../src/profile-serializer';
-import {visitTimeProfile} from '../src/profile-normalizer';
+import {
+  NON_JS_THREADS_FUNCTION_NAME,
+  visitTimeProfile,
+} from '../src/profile-normalizer';
 import {SourceMapper} from '../src/sourcemapper/sourcemapper';
 import {Label, Profile} from 'pprof-format';
 import {

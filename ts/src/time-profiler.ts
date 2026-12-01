@@ -21,11 +21,11 @@ import {
   ColumnNumbers,
   DEFAULT_COLUMN_NUMBERS,
   serializeTimeProfile,
-  GARBAGE_COLLECTION_FUNCTION_NAME,
-  NON_JS_THREADS_FUNCTION_NAME,
 } from './profile-serializer';
 import {
   CapturedProfile,
+  GARBAGE_COLLECTION_FUNCTION_NAME,
+  NON_JS_THREADS_FUNCTION_NAME,
   TimeProfileNormalizerOptions,
   visitTimeProfile,
 } from './profile-normalizer';

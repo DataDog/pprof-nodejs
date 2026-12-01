@@ -47,11 +47,6 @@ import {
   TimeProfile,
 } from './v8-types';
 
-export {
-  GARBAGE_COLLECTION_FUNCTION_NAME,
-  NON_JS_THREADS_FUNCTION_NAME,
-} from './profile-normalizer';
-
 /**
  * Controls how a frame's column number is represented in the emitted profile.
  * - `'drop'`: omit the column; only the line number is emitted. This is the
