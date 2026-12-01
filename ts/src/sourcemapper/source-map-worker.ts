@@ -29,7 +29,13 @@ logger.debug = (message, ...args) => {
   (diagnostics ??= []).push(text);
 };
 
-void lookupMapGroup(workerData as MapLookupRequest).then(result => {
-  const reply: MapWorkerReply = {result, diagnostics};
-  parentPort!.postMessage(reply);
-});
+function lookup(request: MapLookupRequest): void {
+  void lookupMapGroup(request).then(result => {
+    const reply: MapWorkerReply = {result, diagnostics};
+    diagnostics = undefined;
+    parentPort!.postMessage(reply);
+  });
+}
+
+parentPort!.on('message', lookup);
+lookup(workerData as MapLookupRequest);

@@ -133,7 +133,9 @@ can be visited once. If a map cannot be used, the profile keeps the generated
 locations.
 The mapper caches resolved locations and missing maps within a shared limit.
 Create a new mapper when the application's source maps change.
-It reads files asynchronously and decodes large maps on a worker thread.
+The mapper reads files asynchronously and discards embedded source text after
+parsing. One worker decodes large maps in sequence and exits when the active
+captures finish resolving their maps.
 
 [build-image]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml/badge.svg?branch=main
 [build-url]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml
