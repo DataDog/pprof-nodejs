@@ -439,7 +439,7 @@ function visitTree<T extends ProfileNode>(
   }
 }
 
-export function computeTotalHitCount(root: TimeProfileNode): number {
+function computeTotalHitCount(root: TimeProfileNode): number {
   return (
     root.hitCount +
     (root.children as TimeProfileNode[]).reduce(
@@ -549,8 +549,7 @@ export function visitTimeProfile(
   // For very short durations, computation becomes meaningless (eg. if there is only one hit),
   // therefore keep intervalMicros as a lower bound and 2 * intervalMicros as upper bound.
   if (recomputeSamplingInterval) {
-    const totalHitCount =
-      prof.totalHitCount ?? computeTotalHitCount(prof.topDownRoot);
+    const totalHitCount = computeTotalHitCount(prof.topDownRoot);
     if (totalHitCount > 0) {
       intervalMicros = Math.min(
         Math.max(

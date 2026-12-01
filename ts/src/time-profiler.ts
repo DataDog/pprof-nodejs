@@ -50,14 +50,7 @@ const DEFAULT_DURATION_MILLIS: Milliseconds = 60000;
 type Microseconds = number;
 type Milliseconds = number;
 
-type NativeTimeProfiler = InstanceType<typeof TimeProfiler> & {
-  stopAndCollect?: <T>(
-    restart: boolean,
-    callback: (profile: TimeProfile) => T,
-  ) => T;
-};
-
-let gProfiler: NativeTimeProfiler | undefined;
+let gProfiler: InstanceType<typeof TimeProfiler> | undefined;
 let gStore: AsyncLocalStorage<unknown> | undefined;
 let gSourceMapper: SourceMapper | undefined;
 let gIntervalMicros: Microseconds;
@@ -148,13 +141,6 @@ export async function profile(
   return stop();
 }
 
-export async function profileV2(options: TimeProfilerOptions = {}) {
-  options = {...DEFAULT_OPTIONS, ...options};
-  start(options);
-  await setTimeout(options.durationMillis!);
-  return stopV2();
-}
-
 // Temporarily retained for backwards compatibility with older tracer
 export function start(options: TimeProfilerOptions = {}) {
   options = {...DEFAULT_OPTIONS, ...options};
@@ -224,61 +210,6 @@ function stopAndProcess<T>(
     // since the native profiler has already stopped.
     handleStopNoRestart();
   }
-}
-
-/**
- * Stops the profiler through the lazy native path, which passes the profile
- * to `processProfile` while the native profile is still alive. Updates the JS
- * state for the stop or restart even if `processProfile` throws, because the
- * native profiler has already stopped (and restarted) by then. If the native
- * stop itself fails, the state is left as it was.
- */
-function stopAndCollect<T>(
-  restart: boolean,
-  processProfile: (profile: TimeProfile) => T,
-): T {
-  if (!gProfiler) {
-    throw new Error('Wall profiler is not started');
-  }
-
-  let stopped = false;
-  try {
-    return gProfiler.stopAndCollect(restart, (profile: TimeProfile) => {
-      stopped = true;
-      return processProfile(profile);
-    });
-  } finally {
-    if (stopped) {
-      if (restart) {
-        handleStopRestart();
-      } else {
-        handleStopNoRestart();
-      }
-    }
-  }
-}
-
-/**
- * Same as stop() but uses the lazy callback path: serialization happens inside
- * a native callback while the V8 profile is still alive.
- * This reduces memory overhead.
- */
-export function stopV2(
-  restart = false,
-  generateLabels?: GenerateTimeLabelsFunction,
-  lowCardinalityLabels?: string[],
-) {
-  return stopAndCollect(restart, (profile: TimeProfile) =>
-    serializeTimeProfile(
-      profile,
-      gIntervalMicros,
-      gSourceMapper,
-      true,
-      generateLabels,
-      lowCardinalityLabels,
-      gColumnNumbers,
-    ),
-  );
 }
 
 /** Options of a time profile's normalization, set when it is captured. */

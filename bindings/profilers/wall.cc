@@ -1036,34 +1036,6 @@ NAN_METHOD(WallProfiler::Stop) {
   info.GetReturnValue().Set(profile);
 }
 
-// stopAndCollect(restart, callback): callback result
-NAN_METHOD(WallProfiler::StopAndCollect) {
-  if (info.Length() != 2) {
-    return Nan::ThrowTypeError("stopAndCollect must have two arguments.");
-  }
-  if (!info[0]->IsBoolean()) {
-    return Nan::ThrowTypeError("Restart must be a boolean.");
-  }
-  if (!info[1]->IsFunction()) {
-    return Nan::ThrowTypeError("stopAndCollect requires a callback.");
-  }
-
-  bool restart = info[0].As<Boolean>()->Value();
-  auto callback = info[1].As<Function>();
-
-  WallProfiler* wallProfiler =
-      Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
-
-  v8::Local<v8::Value> result;
-  auto err = wallProfiler->StopAndCollectImpl(restart, callback, result);
-  if (!err.success) {
-    return Nan::ThrowTypeError(err.msg.c_str());
-  }
-  if (!result.IsEmpty()) {
-    info.GetReturnValue().Set(result);
-  }
-}
-
 bool WallProfiler::waitForSignal(uint64_t targetCallCount) {
   auto currentCallCount = noCollectCallCount_.load(std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_acquire);
@@ -1090,8 +1062,7 @@ bool WallProfiler::waitForSignal(uint64_t targetCallCount) {
   return res >= targetCallCount;
 }
 
-template <typename ProfileBuilder>
-Result WallProfiler::StopCore(bool restart, ProfileBuilder&& buildProfile) {
+Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
   if (!started_) {
     return Result{"Stop called on not started profiler."};
   }
@@ -1182,11 +1153,14 @@ Result WallProfiler::StopCore(bool restart, ProfileBuilder&& buildProfile) {
     hasCpuTime = collectCpuTime_;
   }
 
-  buildProfile(v8_profile,
-               hasCpuTime,
-               nonJSThreadsCpuTime,
-               contextsByNodePtr,
-               v8ToEpochOffset);
+  profile = TranslateTimeProfile(v8_profile,
+                                 includeLines_,
+                                 contextsByNodePtr,
+                                 hasCpuTime,
+                                 nonJSThreadsCpuTime);
+  Nan::Set(profile.As<v8::Object>(),
+           Nan::New("epochOffset").ToLocalChecked(),
+           Nan::New<v8::Number>(static_cast<double>(v8ToEpochOffset)));
 
   v8_profile->Delete();
 
@@ -1204,55 +1178,6 @@ Result WallProfiler::StopCore(bool restart, ProfileBuilder&& buildProfile) {
   return {};
 }
 
-// Sets the offset that converts the profile's V8 timer values (startTime,
-// endTime) to microseconds since the UNIX epoch, like sample timestamps.
-static void SetEpochOffset(v8::Local<v8::Value> profile,
-                           int64_t v8ToEpochOffset) {
-  Nan::Set(profile.As<v8::Object>(),
-           Nan::New("epochOffset").ToLocalChecked(),
-           Nan::New<v8::Number>(static_cast<double>(v8ToEpochOffset)));
-}
-
-Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
-  return StopCore(restart,
-                  [&](const v8::CpuProfile* v8_profile,
-                      bool hasCpuTime,
-                      int64_t nonJSThreadsCpuTime,
-                      ContextsByNode* contextsByNodePtr,
-                      int64_t v8ToEpochOffset) {
-                    profile = TranslateTimeProfile(v8_profile,
-                                                   includeLines_,
-                                                   contextsByNodePtr,
-                                                   hasCpuTime,
-                                                   nonJSThreadsCpuTime);
-                    SetEpochOffset(profile, v8ToEpochOffset);
-                  });
-}
-
-Result WallProfiler::StopAndCollectImpl(bool restart,
-                                        v8::Local<v8::Function> callback,
-                                        v8::Local<v8::Value>& result) {
-  return StopCore(
-      restart,
-      [&](const v8::CpuProfile* v8_profile,
-          bool hasCpuTime,
-          int64_t nonJSThreadsCpuTime,
-          ContextsByNode* contextsByNodePtr,
-          int64_t v8ToEpochOffset) {
-        auto* isolate = Isolate::GetCurrent();
-        TimeProfileViewState state{includeLines_, contextsByNodePtr, {}};
-        auto profile_view = BuildTimeProfileView(
-            v8_profile, hasCpuTime, nonJSThreadsCpuTime, state);
-        SetEpochOffset(profile_view, v8ToEpochOffset);
-        v8::Local<v8::Value> argv[] = {profile_view};
-        auto cb_result = Nan::Call(
-            callback, isolate->GetCurrentContext()->Global(), 1, argv);
-        if (!cb_result.IsEmpty()) {
-          result = cb_result.ToLocalChecked();
-        }
-      });
-}
-
 NAN_MODULE_INIT(WallProfiler::Init) {
   Local<FunctionTemplate> tpl = Nan::New<FunctionTemplate>(New);
   Local<String> className = Nan::New("TimeProfiler").ToLocalChecked();
@@ -1266,7 +1191,6 @@ NAN_MODULE_INIT(WallProfiler::Init) {
 
   Nan::SetPrototypeMethod(tpl, "start", Start);
   Nan::SetPrototypeMethod(tpl, "stop", Stop);
-  Nan::SetPrototypeMethod(tpl, "stopAndCollect", StopAndCollect);
   Nan::SetPrototypeMethod(tpl, "dispose", Dispose);
   Nan::SetPrototypeMethod(tpl,
                           "v8ProfilerStuckEventLoopDetected",

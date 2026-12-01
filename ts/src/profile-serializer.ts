@@ -48,7 +48,6 @@ import {
 } from './v8-types';
 
 export {
-  computeTotalHitCount,
   GARBAGE_COLLECTION_FUNCTION_NAME,
   NON_JS_THREADS_FUNCTION_NAME,
 } from './profile-normalizer';

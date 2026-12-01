@@ -22,7 +22,6 @@
                             "bindings/binding.cc",
                             "bindings/map-get.cc",
                             "bindings/allocation-profile.cc",
-                            "bindings/allocation-profile-node.cc",
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
@@ -49,7 +48,6 @@
                             "bindings/translate-time-profile.cc",
                             "bindings/test/binding.cc",
                             "bindings/allocation-profile.cc",
-                            "bindings/allocation-profile-node.cc",
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
