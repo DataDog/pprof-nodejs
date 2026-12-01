@@ -357,9 +357,10 @@ describe('ProfileSourceMapper', () => {
     const child = path.join(release, 'linked');
     fs.symlinkSync(path.dirname(target), child, 'junction');
     const excluded = write('release/node_modules/ignored.cjs', '');
-    const allocate = createRequire(__filename)(
-      path.join(alias, 'alloc.cjs'),
-    ) as () => Array<{index: number}>;
+    const requireScript = createRequire(__filename);
+    const entry = path.join(alias, 'alloc.cjs');
+    const generated = requireScript.resolve(entry);
+    const allocate = requireScript(entry) as () => Array<{index: number}>;
     const mapper = new ProfileSourceMapper(alias);
 
     heap.start(256, 64);
@@ -368,10 +369,11 @@ describe('ProfileSourceMapper', () => {
       const output = new PprofProfileBuilder();
       await mapper.prepare(heap.capture()).visit(output.visitor());
       assert.equal(retained.length, 10000);
+      const files = output.build().stringTable.strings;
+      const mapped = path.join(path.dirname(generated), 'alloc.ts');
       assert.ok(
-        output
-          .build()
-          .stringTable.strings.includes(path.join(release, 'alloc.ts')),
+        files.includes(mapped),
+        `expected ${mapped}, saw ${files.filter(file => file.includes('alloc.')).join(', ')}`,
       );
     } finally {
       heap.stop();

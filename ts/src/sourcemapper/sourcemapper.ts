@@ -20,6 +20,7 @@
 // code to generated code.
 
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {promisify} from 'node:util';
 import {Worker} from 'node:worker_threads';
 
 import * as fs from 'fs';
@@ -140,6 +141,18 @@ function relativeWithinRoot(root: string, file: string): string | undefined {
     return undefined;
   }
   return relative;
+}
+
+async function resolveMapRoot(
+  root: string,
+  realpath: (file: string) => Promise<string>,
+): Promise<string | undefined> {
+  try {
+    return await realpath(root);
+  } catch (error) {
+    logger.debug(() => `Failed to resolve source map root ${root}: ${error}`);
+    return undefined;
+  }
 }
 
 // Per TC39 ECMA-426 §11.1.2.1 JavaScriptExtractSourceMapURL (without parsing):
@@ -727,6 +740,7 @@ export class OnDemandSourceMapper {
   readonly #pending = new Map<string, Promise<void>>();
   #cachedText = 0;
   #realRoot?: Promise<string | undefined>;
+  #loaderRoot?: Promise<string | undefined>;
 
   constructor(searchDir: string, debug: boolean) {
     this.#root = path.resolve(searchDir);
@@ -886,20 +900,27 @@ export class OnDemandSourceMapper {
     }
 
     try {
-      this.#realRoot ??= fs.promises.realpath(this.#root).catch(error => {
-        logger.debug(
-          () => `Failed to resolve source map root ${this.#root}: ${error}`,
-        );
-        return undefined;
-      });
-      const root = await this.#realRoot;
+      const root = await (this.#realRoot ??= resolveMapRoot(
+        this.#root,
+        fs.promises.realpath,
+      ));
       if (root === undefined || root.startsWith('/proc/')) {
         return false;
       }
-      // Node's loader can report the script under the canonical root.
-      const relative =
-        relativeWithinRoot(this.#root, file) ??
-        (root === this.#root ? undefined : relativeWithinRoot(root, file));
+      let relative = relativeWithinRoot(this.#root, file);
+      if (relative === undefined && root !== this.#root) {
+        relative = relativeWithinRoot(root, file);
+        if (relative === undefined && process.platform === 'win32') {
+          // Node's loader can keep DOS short names when it resolves junctions.
+          const loaderRoot = await (this.#loaderRoot ??= resolveMapRoot(
+            this.#root,
+            promisify(fs.realpath),
+          ));
+          if (loaderRoot !== undefined) {
+            relative = relativeWithinRoot(loaderRoot, file);
+          }
+        }
+      }
       if (
         relative === undefined ||
         relative.split(path.sep).some(name => !includeDirectory(root, name))
