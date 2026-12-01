@@ -59,6 +59,7 @@ interface MissingMap {
 }
 
 type DeclaredMapResult = DeclaredMap | MissingMap | undefined;
+type RawMap = sourceMap.RawSourceMap | sourceMap.RawIndexMap;
 
 interface ProfilePosition extends SourceLocation {
   file: string;
@@ -78,6 +79,18 @@ export type MapLookupResult =
 export interface MapWorkerReply {
   result: MapLookupResult;
   diagnostics?: string[];
+}
+
+interface MapWorkerJob {
+  request: MapLookupRequest;
+  resolve(reply: MapWorkerReply): void;
+  reject(error: unknown): void;
+}
+
+interface MapWorkerBatch {
+  worker: Worker;
+  jobs: MapWorkerJob[];
+  closing?: Promise<number>;
 }
 
 const readFile = fs.promises.readFile;
@@ -115,6 +128,18 @@ const USE_WORKER = Symbol('large source map');
 
 function includeDirectory(root: string, name: string): boolean {
   return root !== '/proc' && name !== '.git' && name !== 'node_modules';
+}
+
+function relativeWithinRoot(root: string, file: string): string | undefined {
+  const relative = path.relative(root, file);
+  if (
+    path.isAbsolute(relative) ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`)
+  ) {
+    return undefined;
+  }
+  return relative;
 }
 
 // Per TC39 ECMA-426 §11.1.2.1 JavaScriptExtractSourceMapURL (without parsing):
@@ -349,9 +374,9 @@ function generatedPaths(
 }
 
 async function createConsumer(
-  map: sourceMap.RawSourceMap | string,
+  map: RawMap | string,
 ): Promise<sourceMap.SourceMapConsumer> {
-  return new sourceMap.SourceMapConsumer(map as sourceMap.RawSourceMap);
+  return new sourceMap.SourceMapConsumer(map);
 }
 
 /**
@@ -690,6 +715,8 @@ async function forEachConcurrent<T>(
 
 const NO_MAP: SourceLocation = {};
 const MISSING_MAP: SourceLocation = {missingMapFile: true};
+let activeResolutions = 0;
+let mapWorkerBatch: MapWorkerBatch | undefined;
 
 /** Resolves positions for a single run without keeping decoded maps. */
 export class OnDemandSourceMapper {
@@ -739,9 +766,17 @@ export class OnDemandSourceMapper {
       indices.push(index);
     }
 
-    await forEachConcurrent(byFile.entries(), ([file, indices]) =>
-      this.#resolveGroup(file, frames, indices, keys, resolved),
-    );
+    activeResolutions++;
+    try {
+      await forEachConcurrent(byFile.entries(), ([file, indices]) =>
+        this.#resolveGroup(file, frames, indices, keys, resolved),
+      );
+    } finally {
+      // The WASM heap remains allocated until the worker exits.
+      if (--activeResolutions === 0 && mapWorkerBatch !== undefined) {
+        await closeMapWorker(mapWorkerBatch);
+      }
+    }
     return resolved;
   }
 
@@ -846,16 +881,7 @@ export class OnDemandSourceMapper {
   }
 
   async #canReadScript(file: string): Promise<boolean> {
-    if (!SCRIPT_PATTERN.test(file)) return false;
-
-    const relative = path.relative(this.#root, file);
-    if (
-      path.isAbsolute(relative) ||
-      relative === '..' ||
-      relative.startsWith(`..${path.sep}`) ||
-      file.startsWith('/proc/') ||
-      relative.split(path.sep).some(name => !includeDirectory(this.#root, name))
-    ) {
+    if (!SCRIPT_PATTERN.test(file) || file.startsWith('/proc/')) {
       return false;
     }
 
@@ -867,7 +893,19 @@ export class OnDemandSourceMapper {
         return undefined;
       });
       const root = await this.#realRoot;
-      if (root === undefined) return false;
+      if (root === undefined || root.startsWith('/proc/')) {
+        return false;
+      }
+      // Node's loader can report the script under the canonical root.
+      const relative =
+        relativeWithinRoot(this.#root, file) ??
+        (root === this.#root ? undefined : relativeWithinRoot(root, file));
+      if (
+        relative === undefined ||
+        relative.split(path.sep).some(name => !includeDirectory(root, name))
+      ) {
+        return false;
+      }
       // Walking the source tree ignores symlink entries. A sampled path must
       // not cause a read of a script that the directory walk would skip.
       const realFile = await fs.promises.realpath(file);
@@ -911,7 +949,7 @@ export async function lookupMapGroup(
         missingMapFile = true;
         cacheable = declared.definitive;
       } else {
-        const map = JSON.parse(declared.content) as sourceMap.RawSourceMap;
+        const map = JSON.parse(declared.content) as RawMap;
         const locations = await mapPositions(
           map,
           declared.mapDir,
@@ -931,8 +969,10 @@ export async function lookupMapGroup(
     const content = await readMapFile(sidecar, maxBytes, true);
     if (content === USE_WORKER) return USE_WORKER;
     if (content !== undefined) {
+      // The source-map decoder also accepts JSON with this XSSI prefix.
+      const map = JSON.parse(content.replace(/^\)]}'[^\n]*\n/, '')) as RawMap;
       const locations = await mapPositions(
-        parseSidecar(content),
+        map,
         path.dirname(sidecar),
         positions,
         debug,
@@ -951,11 +991,12 @@ export async function lookupMapGroup(
 }
 
 async function mapPositions(
-  map: sourceMap.RawSourceMap | string,
+  map: RawMap,
   mapDir: string,
   positions: GeneratedLocation[],
   debug: boolean,
 ): Promise<SourceLocation[]> {
+  discardSourcesContent(map);
   const consumer = await createConsumer(map);
   try {
     return positions.map(position =>
@@ -966,46 +1007,97 @@ async function mapPositions(
   }
 }
 
-let limitWorker: ReturnType<typeof createLimiter> | undefined;
+function discardSourcesContent(map: RawMap): void {
+  if (map === null || typeof map !== 'object') {
+    return;
+  }
+  if ('sourcesContent' in map) {
+    delete map.sourcesContent;
+  }
+  if ('sections' in map && Array.isArray(map.sections)) {
+    for (const section of map.sections) {
+      discardSourcesContent(section.map);
+    }
+  }
+}
 
 async function lookupInWorker(
   request: MapLookupRequest,
 ): Promise<MapLookupResult> {
-  limitWorker ??= createLimiter(1);
-  const {result, diagnostics} = await limitWorker(
-    () =>
-      new Promise<MapWorkerReply>((resolve, reject) => {
-        const worker = new Worker(
-          path.join(__dirname, 'source-map-worker.js'),
-          {
-            workerData: request,
-            execArgv: [],
-            env: {...process.env, NODE_OPTIONS: ''},
-          },
-        );
-        let reply: MapWorkerReply | undefined;
-        let error: unknown;
-        worker.once('message', (value: MapWorkerReply) => {
-          reply = value;
-        });
-        worker.once('error', failure => {
-          error = failure;
-        });
-        worker.once('exit', code => {
-          if (error !== undefined) {
-            reject(error);
-          } else if (code !== 0 || reply === undefined) {
-            reject(new Error(`Source map worker exited with code ${code}`));
-          } else {
-            resolve(reply);
-          }
-        });
-      }),
+  const {result, diagnostics} = await new Promise<MapWorkerReply>(
+    (resolve, reject) => {
+      const job = {request, resolve, reject};
+      const batch = mapWorkerBatch;
+      if (batch === undefined) {
+        startMapWorker([job]);
+      } else {
+        batch.jobs.push(job);
+        if (batch.jobs.length === 1 && batch.closing === undefined) {
+          sendMapJob(batch, request);
+        }
+      }
+    },
   );
   if (diagnostics !== undefined) {
     for (const message of diagnostics) logger.debug(message);
   }
   return result;
+}
+
+function startMapWorker(jobs: MapWorkerJob[]): void {
+  while (jobs.length > 0) {
+    let worker: Worker;
+    try {
+      worker = new Worker(path.join(__dirname, 'source-map-worker.js'), {
+        workerData: jobs[0].request,
+        execArgv: [],
+        env: {...process.env, NODE_OPTIONS: ''},
+      });
+    } catch (error) {
+      jobs.shift()!.reject(error);
+      continue;
+    }
+
+    const batch: MapWorkerBatch = {worker, jobs};
+    mapWorkerBatch = batch;
+    let error: unknown;
+    worker.on('message', (reply: MapWorkerReply) => {
+      const job = jobs.shift()!;
+      const next = jobs[0];
+      if (next === undefined) worker.unref();
+      else sendMapJob(batch, next.request);
+      job.resolve(reply);
+    });
+    worker.once('error', failure => {
+      error = failure;
+    });
+    worker.once('exit', code => {
+      mapWorkerBatch = undefined;
+      if (batch.closing === undefined) {
+        jobs
+          .shift()
+          ?.reject(
+            error ?? new Error(`Source map worker exited with code ${code}`),
+          );
+      }
+      startMapWorker(jobs);
+    });
+    return;
+  }
+}
+
+function sendMapJob(batch: MapWorkerBatch, request: MapLookupRequest): void {
+  try {
+    batch.worker.ref();
+    batch.worker.postMessage(request);
+  } catch (error) {
+    batch.jobs.shift()!.reject(error);
+    void closeMapWorker(batch);
+  }
+}
+
+function closeMapWorker(batch: MapWorkerBatch): Promise<number> {
+  return (batch.closing ??= batch.worker.terminate());
 }
 
 function markMissingMap(

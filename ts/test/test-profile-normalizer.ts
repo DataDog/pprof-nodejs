@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import * as sinon from 'sinon';
 import {Profile} from 'pprof-format';
 
@@ -369,12 +371,13 @@ describe('profile-normalizer', () => {
       );
     });
 
-    it('should strip file:// prefixes from script names', () => {
+    it('should convert script file URLs to native paths', () => {
+      const file = resolve('app', 'index with spaces.mjs');
       const prof = makeTimeProfile([
-        makeLeaf('foo', {scriptName: 'file:///app/index.mjs'}),
+        makeLeaf('foo', {scriptName: pathToFileURL(file).href}),
       ]);
       const normalized = normalizeTimeProfile(prof, {intervalMicros: 1000});
-      assert.strictEqual(normalized.frames[0].file, '/app/index.mjs');
+      assert.strictEqual(normalized.frames[0].file, file);
     });
   });
 

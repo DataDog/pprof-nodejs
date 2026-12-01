@@ -16,6 +16,7 @@
 
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import {createRequire} from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
@@ -24,6 +25,7 @@ import {Script} from 'node:vm';
 import workerThreads from 'node:worker_threads';
 
 import * as sinon from 'sinon';
+import sourceMap from 'source-map';
 
 import {
   CapturedProfile,
@@ -105,6 +107,19 @@ describe('ProfileSourceMapper', () => {
     fs.mkdirSync(path.dirname(file), {recursive: true});
     fs.writeFileSync(file, content);
     return file;
+  }
+
+  function writeLargeMap(name: string): string {
+    return write(
+      name + '.map',
+      JSON.stringify({
+        version: 3,
+        sources: [name + '.ts'],
+        names: [],
+        mappings: 'AAAA',
+        sourcesContent: [' '.repeat(512 * 1024)],
+      }),
+    );
   }
 
   it('snapshots labels before reading the sampled annotated maps', async () => {
@@ -324,6 +339,57 @@ describe('ProfileSourceMapper', () => {
     }
   });
 
+  it('maps native samples under the canonical path of a symlinked root', async () => {
+    const script = write(
+      'release/alloc.cjs',
+      'module.exports = function allocate() {\n' +
+        '  return Array.from({length: 10000}, (_, index) => ({index}));\n' +
+        '};\n//# sourceMappingURL=alloc.cjs.map\n',
+    );
+    write(
+      'release/alloc.cjs.map',
+      map('alloc.ts', undefined, 'AAAA;AAAA;AAAA'),
+    );
+    const release = path.dirname(script);
+    const alias = path.join(root, 'current');
+    fs.symlinkSync(release, alias, 'junction');
+    const target = write('release/feature/linked.cjs', '');
+    const child = path.join(release, 'linked');
+    fs.symlinkSync(path.dirname(target), child, 'junction');
+    const excluded = write('release/node_modules/ignored.cjs', '');
+    const allocate = createRequire(__filename)(
+      path.join(alias, 'alloc.cjs'),
+    ) as () => Array<{index: number}>;
+    const mapper = new ProfileSourceMapper(alias);
+
+    heap.start(256, 64);
+    try {
+      const retained = allocate();
+      const output = new PprofProfileBuilder();
+      await mapper.prepare(heap.capture()).visit(output.visitor());
+      assert.equal(retained.length, 10000);
+      assert.ok(
+        output
+          .build()
+          .stringTable.strings.includes(path.join(release, 'alloc.ts')),
+      );
+    } finally {
+      heap.stop();
+    }
+
+    const reads = sinon.spy(fs.promises, 'open');
+    const output = new PprofProfileBuilder();
+    await mapper
+      .prepare(
+        capture([
+          [path.join(child, 'linked.cjs'), 1, 1],
+          [excluded, 1, 2],
+        ]),
+      )
+      .visit(output.visitor());
+    assert.equal(reads.callCount, 0);
+  });
+
   for (const kind of [
     'relative URL',
     'file URL',
@@ -423,6 +489,132 @@ describe('ProfileSourceMapper', () => {
       assert.ok(debug.calledWithMatch('Source map lookup succeeded'));
     });
   }
+
+  it('shares a worker across large lookups and releases it after overlapping captures', async () => {
+    const first = write('first.js', '//# sourceMappingURL=first.map\n');
+    const second = write('second.js', '//# sourceMappingURL=second.map\n');
+    writeLargeMap('first');
+    const secondMap = writeLargeMap('second');
+
+    let releaseRead!: () => void;
+    const firstReply = new Promise<void>(resolve => {
+      releaseRead = resolve;
+    });
+    const open = fs.promises.open;
+    sinon
+      .stub(fs.promises, 'open')
+      .callThrough()
+      .withArgs(secondMap)
+      .callsFake(async (...args) => {
+        await firstReply;
+        return open(...args);
+      });
+
+    let exits = 0;
+    const Worker = workerThreads.Worker;
+    const workers = sinon
+      .stub(workerThreads, 'Worker')
+      .callsFake((filename, options) => {
+        const worker = new Worker(filename, options);
+        worker.once('message', releaseRead);
+        worker.once('exit', () => {
+          exits++;
+          releaseRead();
+        });
+        return worker;
+      });
+
+    const mapper = new ProfileSourceMapper(root);
+    const wall = new PprofProfileBuilder();
+    const heap = new PprofProfileBuilder();
+    await Promise.all([
+      mapper
+        .prepare(
+          capture([
+            [first, 1, 1],
+            [second, 1, 2],
+          ]),
+        )
+        .visit(wall.visitor()),
+      mapper.prepare(capture([[second, 1, 2]])).visit(heap.visitor()),
+    ]);
+
+    assert.equal(workers.callCount, 1);
+    assert.equal(exits, 1);
+    const wallFiles = wall.build().stringTable.strings;
+    assert.ok(wallFiles.includes(path.join(root, 'first.ts')));
+    assert.ok(wallFiles.includes(path.join(root, 'second.ts')));
+    assert.ok(
+      heap.build().stringTable.strings.includes(path.join(root, 'second.ts')),
+    );
+  });
+
+  it('resolves the remaining maps after a worker exits during a lookup', async () => {
+    const first = write('first.js', '//# sourceMappingURL=first.map\n');
+    const second = write('second.js', '//# sourceMappingURL=second.map\n');
+    writeLargeMap('first');
+    writeLargeMap('second');
+
+    const Worker = workerThreads.Worker;
+    const workers = sinon
+      .stub(workerThreads, 'Worker')
+      .callsFake((filename, options) => {
+        const worker = new Worker(filename, options);
+        if (workers.callCount === 1) void worker.terminate();
+        return worker;
+      });
+
+    const builder = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(
+        capture([
+          [first, 1, 1],
+          [second, 1, 2],
+        ]),
+      )
+      .visit(builder.visitor());
+
+    assert.equal(workers.callCount, 2);
+    const files = builder.build().stringTable.strings;
+    assert.equal(
+      files.filter(file => file === first || file === second).length,
+      1,
+    );
+    assert.equal(files.filter(file => file.endsWith('.ts')).length, 1);
+  });
+
+  it('discards embedded source text from basic and indexed lookup maps', async () => {
+    const basic = {
+      version: 3,
+      sources: ['app.ts'],
+      names: [],
+      mappings: 'AAAA',
+      sections: null,
+    };
+    const withSource = {...basic, sourcesContent: ['embedded code']};
+    const offset = {line: 0, column: 0};
+    const annotated = write('app.js', '//# sourceMappingURL=app.map\n');
+    write('app.map', JSON.stringify(withSource));
+    const adjacent = write('bundle.js', '');
+    write(
+      'bundle.js.map',
+      `)]}'\n${JSON.stringify({version: 3, sections: [{offset, map: withSource}]})}`,
+    );
+    const createConsumer = sinon.spy(sourceMap, 'SourceMapConsumer');
+    const mapper = new ProfileSourceMapper(root);
+
+    for (const [file, expected] of [
+      [annotated, basic],
+      [adjacent, {version: 3, sections: [{offset, map: basic}]}],
+    ] as const) {
+      const builder = new PprofProfileBuilder();
+      await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
+      assert.ok(
+        builder.build().stringTable.strings.includes(path.join(root, 'app.ts')),
+      );
+      assert.deepEqual(createConsumer.lastCall.args[0], expected);
+    }
+  });
 
   it('reports a non-file annotation as missing after a worker lookup', async function () {
     if (process.platform === 'win32') this.skip();
