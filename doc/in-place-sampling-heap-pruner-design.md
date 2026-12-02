@@ -175,7 +175,7 @@ sequenceDiagram
 
   Note over TS,V8: Start (startup failure -> immediate live-only, zero restarts)
   TS->>Heap: startSamplingHeapProfiler(interval, depth, true)
-  Heap->>Heap: Validate sample_interval > 0; get/create PerIsolateData HeapProfilerState
+  Heap->>Heap: Validate sample_interval > 0, get/create PerIsolateData HeapProfilerState
   Heap->>Pruner: Start(isolate, interval, depth)
   alt Supported & StartSamplingHeapProfiler(kAllocationFlags) returns true
     Pruner->>V8: 12-slot diff + ascending-offset read-only V8Profiler validation
@@ -186,7 +186,7 @@ sequenceDiagram
     end
   else Foreign sampler active (StartSamplingHeapProfiler returns false)
     Note over Pruner: Leave foreign sampler untouched (IsActive() == false)
-  else Unsupported platform/version (#else: Windows / Node != 26)
+  else Unsupported platform/version (Windows / Node != 26)
     Pruner->>V8: StartSamplingHeapProfiler(kSamplingNoFlags) directly
   end
   TS->>Heap: usesInPlacePruner() -> sync startedWithAllocations
