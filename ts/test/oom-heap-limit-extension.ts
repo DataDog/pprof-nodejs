@@ -21,6 +21,7 @@ import * as v8 from 'v8';
 import {Profile} from 'pprof-format';
 
 import {heap, HeapLimitExtensionSize} from '../src/index';
+import {usesInPlacePruner} from '../src/heap-profiler-bindings';
 
 const MB = 1024 * 1024;
 const CHUNK_SIZE = 4 * MB;
@@ -80,6 +81,13 @@ function deadShortLivedChurn(): number {
 
 let callbackInvoked = false;
 heap.start(MB, 64, allocations);
+if (
+  allocations &&
+  process.platform !== 'win32' &&
+  Number(process.versions.node.split('.')[0]) === 26
+) {
+  assert.strictEqual(usesInPlacePruner(), true);
+}
 heap.monitorOutOfMemory(
   heapLimitExtensionSize,
   1,
