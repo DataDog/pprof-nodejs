@@ -690,6 +690,16 @@ it('should collect allocation profiles without forcing GC', function () {
   assert.doesNotMatch(output, /sampling profiler/);
 });
 
+// Under the ASAN CI job, `node -e` child processes inherit LD_PRELOAD=libasan
+// and run LeakSanitizer on exit, which trips a 32-byte leak inside Node's own
+// ContextifyScript::New on Node 25. Keep ASAN enabled in the child while
+// disabling LSAN leak detection at exit.
+const CHILD_EXEC_OPTIONS = {
+  encoding: 'utf8' as const,
+  timeout: 25000,
+  env: {...process.env, LSAN_OPTIONS: 'detect_leaks=0'},
+};
+
 it('should preserve live objects across allocation profiles without double-counting allocations', function () {
   this.timeout(30000);
   const major = Number(process.versions.node.split('.')[0]);
@@ -757,7 +767,7 @@ it('should preserve live objects across allocation profiles without double-count
       heap.stop();
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -842,7 +852,7 @@ it('should not leak dead samples when initial collections contain only dead samp
       heap.stop();
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -930,7 +940,7 @@ it('should detect external sampler replacement and downgrade cleanly to live-onl
       })().catch(err => { console.error(err); process.exit(1); });
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -985,7 +995,7 @@ it('should keep call-tree nodes bounded when distinct function names are created
       heap.stop();
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -1025,7 +1035,7 @@ it('should fall back to live-only mode when an external sampler is already activ
       })().catch(err => { console.error(err); process.exit(1); });
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -1161,7 +1171,7 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       heap.stop();
     `,
     ],
-    {encoding: 'utf8', timeout: 25000},
+    CHILD_EXEC_OPTIONS,
   );
 });
 
@@ -1185,7 +1195,7 @@ it('should enforce Node version / platform startup guards for allocation mode', 
         assert.throws(() => heap.profile(), /Heap profiler is not enabled/);
       `,
       ],
-      {encoding: 'utf8', timeout: 25000},
+      CHILD_EXEC_OPTIONS,
     );
   } else if (process.platform === 'win32' || major > 26) {
     execFileSync(
@@ -1204,7 +1214,7 @@ it('should enforce Node version / platform startup guards for allocation mode', 
         heap.stop();
       `,
       ],
-      {encoding: 'utf8', timeout: 25000},
+      CHILD_EXEC_OPTIONS,
     );
   } else {
     this.skip();
