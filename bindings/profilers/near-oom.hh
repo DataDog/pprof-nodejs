@@ -54,7 +54,7 @@ struct HeapProfilerState {
     UninstallNearHeapLimitCallback();
 
     auto profiler = isolate->GetHeapProfiler();
-    if (profiler) {
+    if (!stopped && profiler) {
       profiler->StopSamplingHeapProfiler();
     }
 
@@ -128,6 +128,7 @@ struct HeapProfilerState {
   bool isMainThread = true;
   bool callbackInstalled = false;
   bool insideCallback = false;
+  bool stopped = false;
 };
 
 }  // namespace dd

@@ -138,14 +138,14 @@ function collectProfile<T>(
   }
 }
 
-export function convertProfile(
+function convertProfileWithMode(
   rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+  allocations: boolean,
   ignoreSamplePath?: string,
   sourceMapper?: SourceMapper,
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
-  const allocations = startedWithAllocations;
   const startTimeNanos = BigInt(Date.now()) * 1_000_000n;
   return serializeHeapProfile(
     addExternalMemoryNode(rootNode, allocations),
@@ -155,6 +155,23 @@ export function convertProfile(
     sourceMapper,
     generateLabels,
     allocations,
+    columnNumbers,
+  );
+}
+
+export function convertProfile(
+  rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+  ignoreSamplePath?: string,
+  sourceMapper?: SourceMapper,
+  generateLabels?: GenerateAllocationLabelsFunction,
+  columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
+): Profile {
+  return convertProfileWithMode(
+    rootNode,
+    startedWithAllocations,
+    ignoreSamplePath,
+    sourceMapper,
+    generateLabels,
     columnNumbers,
   );
 }
@@ -183,8 +200,8 @@ function addExternalMemoryNode(
         {
           inuseObjects: 1,
           inuseSpaceBytes: external,
-          allocObjects: 1,
-          allocSpaceBytes: external,
+          allocObjects: 0,
+          allocSpaceBytes: 0,
         },
       ],
     };
@@ -306,7 +323,9 @@ export function monitorOutOfMemory(
   let newCallback;
   if (typeof callback !== 'undefined') {
     newCallback = (profile: AllocationProfileNode) => {
-      callback(convertProfile(profile));
+      // Near-OOM capture always translates live-only AllocationProfileNode
+      // entries, even when started with allocations = true.
+      callback(convertProfileWithMode(profile, false));
     };
   }
   const automatic = heapLimitExtensionSize === 'auto';

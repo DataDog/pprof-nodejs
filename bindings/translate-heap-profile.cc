@@ -71,26 +71,8 @@ class HeapProfileTranslator : ProfileTranslator {
     if (!allocation_stats) {
       return TranslateAllocationProfile(node);
     }
-
-    v8::Local<v8::Array> children = NewArray(node->children.size());
-    for (size_t i = 0; i < node->children.size(); i++) {
-      Set(children,
-          i,
-          TranslateAllocationProfile(node->children[i], allocation_stats));
-    }
-
-    auto node_stats = allocation_stats->find(node->node_id);
-    v8::Local<v8::Array> allocations = TranslateAllocationStats(
-        isolate,
-        node_stats == allocation_stats->end() ? nullptr : &node_stats->second);
-
-    return CreateNode(node->name,
-                      node->script_name,
-                      NewInteger(node->script_id),
-                      NewInteger(node->line_number),
-                      NewInteger(node->column_number),
-                      children,
-                      allocations);
+    const AllocationStatKeys keys(isolate);
+    return TranslateAllocationNode(node, *allocation_stats, keys);
   }
 
   v8::Local<v8::Value> TranslateAllocationProfile(Node* node) {
@@ -117,6 +99,33 @@ class HeapProfileTranslator : ProfileTranslator {
   }
 
  private:
+  v8::Local<v8::Value> TranslateAllocationNode(
+      v8::AllocationProfile::Node* node,
+      const AllocationProfileNodeStatsMap& allocation_stats,
+      const AllocationStatKeys& keys) {
+    v8::EscapableHandleScope scope(isolate);
+    v8::Local<v8::Array> children = NewArray(node->children.size());
+    for (size_t i = 0; i < node->children.size(); i++) {
+      Set(children,
+          i,
+          TranslateAllocationNode(node->children[i], allocation_stats, keys));
+    }
+
+    auto node_stats = allocation_stats.find(node->node_id);
+    v8::Local<v8::Array> allocations =
+        (node_stats == allocation_stats.end() || node_stats->second.empty())
+            ? NewArray(0)
+            : TranslateAllocationStats(isolate, &node_stats->second, &keys);
+
+    return scope.Escape(CreateNode(node->name,
+                                   node->script_name,
+                                   NewInteger(node->script_id),
+                                   NewInteger(node->line_number),
+                                   NewInteger(node->column_number),
+                                   children,
+                                   allocations));
+  }
+
   v8::Local<v8::Object> CreateNode(v8::Local<v8::String> name,
                                    v8::Local<v8::String> scriptName,
                                    v8::Local<v8::Integer> scriptId,

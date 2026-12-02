@@ -326,7 +326,15 @@ describe('HeapProfiler', () => {
       const stackDepth = 32;
       heapProfiler.start(intervalBytes, stackDepth, true);
       const profile = heapProfiler.profile();
-      assert.ok(profile.sample.some(sample => sample.value[2] === 1024));
+      const externalSample = profile.sample.find(
+        sample => sample.value[2] === 1024,
+      );
+      if (!externalSample) {
+        throw new Error('expected (external) sample with inuse=1024');
+      }
+      assert.strictEqual(externalSample.value[0], 1);
+      assert.strictEqual(externalSample.value[1], 0);
+      assert.strictEqual(externalSample.value[3], 0);
     });
 
     it('should throw error when not started', () => {
@@ -486,6 +494,54 @@ describe('foreign heap sampler', () => {
       });
     });
   });
+  it('should reject intervalBytes === 0 with RangeError without wedging state', () => {
+    assert.throws(
+      () => heapProfiler.start(0, 64, false),
+      RangeError,
+      'live mode with interval 0 must throw RangeError',
+    );
+    if (Number(process.versions.node.split('.')[0]) >= 26) {
+      assert.throws(
+        () => heapProfiler.start(0, 64, true),
+        RangeError,
+        'allocation mode with interval 0 must throw RangeError',
+      );
+    }
+    // Verify JS enabled state was not wedged by the failed start calls.
+    heapProfiler.start(64 * 1024, 64, false);
+    const p = heapProfiler.profile();
+    assert.ok(p.sampleType.length === 2);
+    heapProfiler.stop();
+  });
+
+  it('should ignore Object.prototype setters via CreateDataProperty during getAllocationProfile', () => {
+    const major = Number(process.versions.node.split('.')[0]);
+    const setter = () => {
+      throw new Error('prototype setter must not be invoked');
+    };
+    Object.defineProperty(Object.prototype, 'children', {
+      configurable: true,
+      set: setter,
+    });
+    Object.defineProperty(Object.prototype, 'inuseObjects', {
+      configurable: true,
+      set: setter,
+    });
+    try {
+      heapProfiler.start(64 * 1024, 64, major >= 26);
+      const retained: number[][] = [];
+      for (let i = 0; i < 16; i++) {
+        retained.push(new Array<number>(16 * 1024).fill(i + 0.5));
+      }
+      assert.ok(retained.length === 16);
+      const root = heapProfiler.v8Profile();
+      assert.ok(Array.isArray(root.children));
+      heapProfiler.stop();
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).children;
+      delete (Object.prototype as Record<string, unknown>).inuseObjects;
+    }
+  });
 });
 
 describe('OOMMonitoring', () => {
@@ -506,6 +562,73 @@ describe('OOMMonitoring', () => {
     assert.strictEqual(code, 0, output);
   });
 
+  it('should invoke async JS OOM callback in allocation mode with live-only profile', async function () {
+    if (Number(process.versions.node.split('.')[0]) < 26) {
+      this.skip();
+    }
+    this.timeout(30000);
+    const {code, output} = await runOomFixture(
+      'oom-heap-limit-extension.js',
+      CONFIGURED_HEAP_EXTENSION,
+      'allocations-callback',
+    );
+    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
+    assert.ok(
+      output.includes('oom-callback:inuse_objects,inuse_space:'),
+      output,
+    );
+    const match = output.match(
+      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+)/,
+    );
+    if (!match) {
+      throw new Error(output);
+    }
+    assert.ok(Number(match[1]) > 0, output);
+    assert.ok(Number(match[2]) > 0, output);
+    assert.strictEqual(code, 0, output);
+  });
+
+  it('should invoke interrupt JS OOM callback in allocation mode with live-only profile', async function () {
+    if (Number(process.versions.node.split('.')[0]) < 26) {
+      this.skip();
+    }
+    this.timeout(30000);
+    const {code, output} = await runOomFixture(
+      'oom-heap-limit-extension.js',
+      CONFIGURED_HEAP_EXTENSION,
+      'allocations-interrupt',
+    );
+    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
+    assert.ok(
+      output.includes('oom-callback:inuse_objects,inuse_space:'),
+      output,
+    );
+    const match = output.match(
+      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+)/,
+    );
+    if (!match) {
+      throw new Error(output);
+    }
+    assert.ok(Number(match[1]) > 0, output);
+    assert.ok(Number(match[2]) > 0, output);
+    assert.strictEqual(code, 0, output);
+  });
+
+  it('should keep a restarted profiler active when OOM callback calls stop() then start()', async function () {
+    if (Number(process.versions.node.split('.')[0]) < 26) {
+      this.skip();
+    }
+    this.timeout(30000);
+    const {code, output} = await runOomFixture(
+      'oom-heap-limit-extension.js',
+      CONFIGURED_HEAP_EXTENSION,
+      'allocations-restart',
+    );
+    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
+    assert.ok(output.includes('post-restart-samples:'), output);
+    assert.strictEqual(code, 0, output);
+  });
+
   async function runOomFixture(
     script: string,
     heapLimitExtensionSize: string,
@@ -515,6 +638,12 @@ describe('OOMMonitoring', () => {
       path.join(__dirname, script),
       [heapLimitExtensionSize, mode],
       {
+        env: {
+          ...process.env,
+          // Fixture children terminate via process.exit(0) without releasing
+          // retained memory; disable LSAN leak detection on exit.
+          LSAN_OPTIONS: 'detect_leaks=0',
+        },
         execArgv: [
           '--expose-gc',
           '--max-old-space-size=64',
