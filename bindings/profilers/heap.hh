@@ -37,10 +37,6 @@ class HeapProfiler {
   // getAllocationProfile(): AllocationProfileNode
   static NAN_METHOD(GetAllocationProfile);
 
-  // Signature:
-  // mapAllocationProfile(callback): callback result
-  static NAN_METHOD(MapAllocationProfile);
-
   static NAN_METHOD(MonitorOutOfMemory);
 
   static NAN_MODULE_INIT(Init);

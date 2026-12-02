@@ -49,8 +49,6 @@ constexpr size_t kDictionaryTemplateCount =
 class PerIsolateData {
  private:
   Nan::Global<v8::Function> wall_profiler_constructor;
-  Nan::Global<v8::Function> allocation_node_constructor;
-  Nan::Global<v8::Function> time_profile_node_constructor;
   std::shared_ptr<HeapProfilerState> heap_profiler_state;
 #if DD_V8_HAS_DICTIONARY_TEMPLATE
   std::array<Nan::Global<v8::DictionaryTemplate>, kDictionaryTemplateCount>
@@ -64,8 +62,6 @@ class PerIsolateData {
   static PerIsolateData* For(v8::Isolate* isolate);
 
   Nan::Global<v8::Function>& WallProfilerConstructor();
-  Nan::Global<v8::Function>& AllocationNodeConstructor();
-  Nan::Global<v8::Function>& TimeProfileNodeConstructor();
   std::shared_ptr<HeapProfilerState>& GetHeapProfilerState();
 #if DD_V8_HAS_DICTIONARY_TEMPLATE
   v8::Local<v8::DictionaryTemplate> GetDictionaryTemplate(

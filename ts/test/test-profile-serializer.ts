@@ -17,12 +17,14 @@ import * as sinon from 'sinon';
 import * as tmp from 'tmp';
 
 import {
-  NON_JS_THREADS_FUNCTION_NAME,
   PprofProfileBuilder,
   serializeHeapProfile,
   serializeTimeProfile,
 } from '../src/profile-serializer';
-import {visitTimeProfile} from '../src/profile-normalizer';
+import {
+  NON_JS_THREADS_FUNCTION_NAME,
+  visitTimeProfile,
+} from '../src/profile-normalizer';
 import {SourceMapper} from '../src/sourcemapper/sourcemapper';
 import {Label, Profile} from 'pprof-format';
 import {
@@ -316,6 +318,59 @@ describe('profile-serializer', () => {
         new Label({key: st.dedup('someNum'), num: 42}),
         new Label({key: st.dedup('someBigint'), num: 18446744073709551557n}),
       ]);
+    });
+
+    it('shares cached labels without changing label values or order', () => {
+      const values = [42, 42n, 42n, 42, '42', '42'];
+      const zeroValues = ['', 0n, NaN, -0, '', 0];
+      const {topDownRoot} = labelEncodingProfile;
+      const leaf: TimeProfileNode = {
+        ...topDownRoot.children[0],
+        hitCount: values.length,
+        contexts: values.map((value, index) => ({
+          context: {cached: value, zero: zeroValues[index], uncached: 'same'},
+          timestamp: BigInt(index + 1),
+        })),
+      };
+      const profile = serializeTimeProfile(
+        {
+          ...labelEncodingProfile,
+          topDownRoot: {...topDownRoot, children: [leaf]},
+        },
+        1000,
+        undefined,
+        false,
+        undefined,
+        ['cached', 'zero'],
+      );
+      const labels = profile.sample.map(sample => sample.label);
+      const strings = profile.stringTable.strings;
+      assert.deepStrictEqual(
+        labels.map(sample =>
+          sample.map(label => [
+            strings[Number(label.key)],
+            strings[Number(label.str)],
+            label.num,
+          ]),
+        ),
+        values.map(value => [
+          [
+            'cached',
+            typeof value === 'string' ? value : '',
+            typeof value === 'string' ? 0 : value,
+          ],
+          ['zero', '', 0],
+          ['uncached', 'same', 0],
+        ]),
+      );
+      assert.strictEqual(labels[0][0], labels[3][0]);
+      assert.strictEqual(labels[1][0], labels[2][0]);
+      assert.strictEqual(labels[4][0], labels[5][0]);
+      assert.ok(labels.every(sample => sample[1] === labels[0][1]));
+      assert.strictEqual(
+        new Set(labels.map(sample => sample[2])).size,
+        values.length,
+      );
     });
   });
 
@@ -867,23 +922,48 @@ describe('profile-serializer', () => {
 
   describe('PprofProfileBuilder', () => {
     it('builds the same profile as serializeTimeProfile', () => {
+      const sourceMapper = new SourceMapper();
+      sinon.stub(sourceMapper, 'mappingInfo').callsFake(frame => ({
+        ...frame,
+        column: 17,
+        missingMapFile: true,
+      }));
       const builder = new PprofProfileBuilder({columnNumbers: 'emit'});
       visitTimeProfile(v8TimeProfile, builder.visitor(), {
         intervalMicros: 1000,
+        sourceMapper,
       });
       const expected = serializeTimeProfile(
         v8TimeProfile,
         1000,
-        undefined,
+        sourceMapper,
         false,
         undefined,
         [],
         'emit',
       );
-      assert.deepStrictEqual(
-        Buffer.from(builder.build().encode()),
-        Buffer.from(expected.encode()),
+      const profile = builder.build();
+      assert.ok(
+        profile.location.some(location =>
+          location.line.some(line => Number(line.column) === 17),
+        ),
       );
+      assert.deepStrictEqual(profile.encode(), expected.encode());
+    });
+
+    it('can build again after callers change the returned profile arrays', () => {
+      const builder = new PprofProfileBuilder();
+      visitTimeProfile(v8TimeProfile, builder.visitor(), {
+        intervalMicros: 1000,
+      });
+      const profile = builder.build();
+      const expected = profile.encode();
+
+      profile.sample.length = 0;
+      profile.location.length = 0;
+      profile.function.length = 0;
+
+      assert.deepStrictEqual(builder.build().encode(), expected);
     });
 
     it('takes samples from a visitor that emits them itself', () => {

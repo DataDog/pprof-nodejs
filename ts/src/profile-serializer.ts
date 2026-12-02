@@ -17,7 +17,6 @@
 import {
   Function,
   Label,
-  LabelInput,
   Line,
   Location,
   Profile,
@@ -32,6 +31,7 @@ import {
   HeapProfileNormalizerOptions,
   ProfileVisitor,
   SampleLabel,
+  SampleLabelValue,
   SampleType,
   TimeProfileNormalizerOptions,
   visitHeapProfile,
@@ -46,12 +46,6 @@ import {
   GenerateTimeLabelsFunction,
   TimeProfile,
 } from './v8-types';
-
-export {
-  computeTotalHitCount,
-  GARBAGE_COLLECTION_FUNCTION_NAME,
-  NON_JS_THREADS_FUNCTION_NAME,
-} from './profile-normalizer';
 
 /**
  * Controls how a frame's column number is represented in the emitted profile.
@@ -76,6 +70,8 @@ export {
 export type ColumnNumbers = 'drop' | 'pack' | 'emit';
 
 export const DEFAULT_COLUMN_NUMBERS: ColumnNumbers = 'drop';
+
+const EMPTY_LABEL_INPUT: Label[] = [];
 
 /**
  * Packs a frame's line and column into the single value carried by the pprof
@@ -161,15 +157,15 @@ export class PprofProfileBuilder {
  */
 function serialize(
   visit: (visitor: ProfileVisitor) => VisitResult,
-  lowCardinalityLabels: string[] = [],
-  columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
+  lowCardinalityLabels: string[],
+  columnNumbers: ColumnNumbers,
 ): Profile {
-  const builder = new PprofProfileBuilder({
+  const [visitor, build] = createPprofVisitor(
     lowCardinalityLabels,
     columnNumbers,
-  });
-  visit(builder.visitor());
-  return builder.build();
+  );
+  visit(visitor);
+  return build(true);
 }
 
 /** Returns a visitor that collects a pprof profile, and a function to build it. */
@@ -177,7 +173,7 @@ function createPprofVisitor(
   lowCardinalityLabels: string[],
   columnNumbers: ColumnNumbers,
   timestampLabel?: string,
-): [ProfileVisitor, () => Profile] {
+): [ProfileVisitor, (adoptArrays?: boolean) => Profile] {
   const stringTable = new StringTable();
   const timestampKey =
     timestampLabel === undefined
@@ -190,9 +186,12 @@ function createPprofVisitor(
   const functionIdMap = new Map<string, number>();
   const packColumns = columnNumbers === 'pack';
   const emitColumns = columnNumbers === 'emit';
-  const labelCaches: Map<number | bigint, Label>[] = [];
-  for (const l of lowCardinalityLabels) {
-    labelCaches[stringTable.dedup(l)] = new Map<number | bigint, Label>();
+  let labelCaches:
+    | Map<string, {keyIndex: number; labels: Map<SampleLabelValue, Label>}>
+    | undefined;
+  for (const key of lowCardinalityLabels) {
+    labelCaches ??= new Map();
+    labelCaches.set(key, {keyIndex: stringTable.dedup(key), labels: new Map()});
   }
   let profile: ProfileInput = {};
   let hasMissingMapFiles = false;
@@ -222,36 +221,45 @@ function createPprofVisitor(
     },
     stack: frameIds => stacks.push(frameIds) - 1,
     sample: sample => {
-      const labels = dedupLabels(buildLabels(sample.labels));
+      const labels = buildLabels(sample.labels);
       if (timestampKey !== undefined && sample.timestamp !== undefined) {
         // A timestamp is unique to its sample, so its Label isn't shared
         labels.push(new Label({key: timestampKey, num: sample.timestamp}));
       }
-      samples.push(
-        new Sample({
-          locationId: stacks[sample.stackId],
-          value: sample.values,
-          label: labels,
-        }),
-      );
+      // The codec copies input labels. Assign the prepared array directly.
+      const message = new Sample({
+        locationId: stacks[sample.stackId],
+        value: sample.values,
+        label: EMPTY_LABEL_INPUT,
+      });
+      message.label = labels;
+      samples.push(message);
     },
     end: result => {
       hasMissingMapFiles = result.hasMissingMapFiles;
     },
   };
 
-  const build = () => {
+  const build = (adoptArrays = false) => {
     const input: ProfileInput = {
       ...profile,
-      sample: samples,
-      location: locations,
-      function: functions,
       stringTable,
     };
     if (hasMissingMapFiles) {
       input.comment = [stringTable.dedup('dd:has-missing-map-files')];
     }
-    return new Profile(input);
+    if (!adoptArrays) {
+      input.sample = samples;
+      input.location = locations;
+      input.function = functions;
+      return new Profile(input);
+    }
+    // The one-shot serializer can give the codec ownership of these arrays.
+    const output = new Profile(input);
+    output.sample = samples;
+    output.location = locations;
+    output.function = functions;
+    return output;
   };
 
   return [visitor, build];
@@ -308,34 +316,19 @@ function createPprofVisitor(
     const labels: Label[] = new Array(sampleLabels.length);
     for (let i = 0; i < sampleLabels.length; i++) {
       const [key, value] = sampleLabels[i];
-      const labelInput: LabelInput = {key: stringTable.dedup(key)};
-      if (typeof value === 'string') {
-        labelInput.str = stringTable.dedup(value);
-      } else {
-        labelInput.num = value;
+      const cache = labelCaches?.get(key);
+      const keyIndex = cache?.keyIndex ?? stringTable.dedup(key);
+      // Empty strings and zero-valued labels encode the same fields.
+      const labelValue = value || 0;
+      let label = cache?.labels.get(labelValue);
+      if (label === undefined) {
+        const isString = typeof labelValue === 'string';
+        const str = isString ? stringTable.dedup(labelValue) : 0;
+        const num = isString ? 0 : labelValue;
+        label = new Label({key: keyIndex, str, num});
+        cache?.labels.set(labelValue, label);
       }
-      labels[i] = new Label(labelInput);
-    }
-    return labels;
-  }
-
-  function dedupLabels(labels: Label[]) {
-    for (let i = 0; i < labels.length; i++) {
-      const label = labels[i];
-      const cache = labelCaches[Number(label.key)];
-      if (cache !== undefined) {
-        const key = label.str ?? label.num;
-        const exlabel = cache.get(key);
-        if (exlabel === undefined) {
-          cache.set(key, label);
-        } else if (
-          label.str === exlabel.str &&
-          label.num === exlabel.num &&
-          label.numUnit === exlabel.numUnit
-        ) {
-          labels[i] = exlabel;
-        }
-      }
+      labels[i] = label;
     }
     return labels;
   }
@@ -354,7 +347,7 @@ export function serializeTimeProfile(
   sourceMapper?: SourceMapper,
   recomputeSamplingInterval = false,
   generateLabels?: GenerateTimeLabelsFunction,
-  lowCardinalityLabels: string[] = [],
+  lowCardinalityLabels?: string[],
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
   const options: TimeProfileNormalizerOptions = {
@@ -365,7 +358,7 @@ export function serializeTimeProfile(
   };
   return serialize(
     visitor => visitTimeProfile(prof, visitor, options),
-    lowCardinalityLabels,
+    lowCardinalityLabels ?? [],
     columnNumbers,
   );
 }

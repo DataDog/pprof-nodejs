@@ -18,7 +18,6 @@ import {Profile} from 'pprof-format';
 
 import {
   getAllocationProfile,
-  mapAllocationProfile,
   startSamplingHeapProfiler,
   restartSamplingHeapProfiler,
   stopSamplingHeapProfiler,
@@ -60,29 +59,6 @@ export function v8Profile():
     throw new Error('Heap profiler is not enabled.');
   }
   return getAllocationProfile();
-}
-
-/**
- * Map the heap profile to a converted profile using callback function when
- * heapProfiler is enabled. Otherwise throws an error.
- *
- * WARNING: Nodes in the tree are only valid during the callback. Do not store
- * references to them. The memory is freed when the callback returns.
- *
- * @param callback - function to convert the heap profile to a converted
-  |file
- * @returns <T> converted profile
- */
-export function v8ProfileV2<T>(
-  callback: (root: AllocationProfileNode) => T,
-): T {
-  if (!enabled) {
-    throw new Error('Heap profiler is not enabled.');
-  }
-  if (startedWithAllocations) {
-    throw new Error('profileV2 does not support allocation mode.');
-  }
-  return mapAllocationProfile(callback);
 }
 
 /**
@@ -226,31 +202,6 @@ function addExternalMemoryNode(
   };
   const heapRoot = rootNode as AllocationProfileNode;
   return {...heapRoot, children: [...heapRoot.children, externalNode]};
-}
-
-/**
- * Collects a profile and returns it serialized in pprof format using lazy V2 API.
- * Throws if heap profiler is not enabled.
- *
- * @param ignoreSamplePath
- * @param sourceMapper
- * @param generateLabels
- */
-export function profileV2(
-  ignoreSamplePath?: string,
-  sourceMapper?: SourceMapper,
-  generateLabels?: GenerateAllocationLabelsFunction,
-  columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
-): Profile {
-  return v8ProfileV2(root => {
-    return convertProfile(
-      root,
-      ignoreSamplePath,
-      sourceMapper,
-      generateLabels,
-      columnNumbers,
-    );
-  });
 }
 
 /**

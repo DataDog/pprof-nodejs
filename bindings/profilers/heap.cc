@@ -16,7 +16,6 @@
 
 #include "heap.hh"
 
-#include "allocation-profile-node.hh"
 #include "allocation-profile.hh"
 #include "near-oom.hh"
 #include "per-isolate-data.hh"
@@ -190,41 +189,6 @@ NAN_METHOD(HeapProfiler::GetAllocationProfile) {
       root, allocations ? &allocation_stats : nullptr));
 }
 
-// mapAllocationProfile(callback): callback result
-NAN_METHOD(HeapProfiler::MapAllocationProfile) {
-  if (info.Length() < 1 || !info[0]->IsFunction()) {
-    return Nan::ThrowTypeError("mapAllocationProfile requires a callback");
-  }
-  auto isolate = info.GetIsolate();
-  auto callback = info[0].As<v8::Function>();
-  auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
-  if (state && state->allocations) {
-    return Nan::ThrowError(
-        "mapAllocationProfile does not support allocation mode.");
-  }
-
-  std::unique_ptr<v8::AllocationProfile> profile(
-      isolate->GetHeapProfiler()->GetAllocationProfile());
-
-  if (!profile) {
-    return Nan::ThrowError("Heap profiler is not enabled.");
-  }
-
-  // As in GetAllocationProfile: V8's profiler may be running without us having
-  // started it, so there may be no per-isolate state to update.
-  if (state) {
-    state->OnNewProfile();
-  }
-
-  auto root = AllocationProfileNodeView::New(profile->GetRootNode());
-  v8::Local<v8::Value> argv[] = {root};
-  auto result =
-      Nan::Call(callback, isolate->GetCurrentContext()->Global(), 1, argv);
-  if (!result.IsEmpty()) {
-    info.GetReturnValue().Set(result.ToLocalChecked());
-  }
-}
-
 NAN_MODULE_INIT(HeapProfiler::Init) {
   v8::Local<v8::Object> heapProfiler = Nan::New<v8::Object>();
   Nan::SetMethod(
@@ -234,7 +198,6 @@ NAN_MODULE_INIT(HeapProfiler::Init) {
   Nan::SetMethod(
       heapProfiler, "stopSamplingHeapProfiler", StopSamplingHeapProfiler);
   Nan::SetMethod(heapProfiler, "getAllocationProfile", GetAllocationProfile);
-  Nan::SetMethod(heapProfiler, "mapAllocationProfile", MapAllocationProfile);
   Nan::SetMethod(heapProfiler, "monitorOutOfMemory", MonitorOutOfMemory);
   Nan::Set(target,
            Nan::New<v8::String>("heapProfiler").ToLocalChecked(),
