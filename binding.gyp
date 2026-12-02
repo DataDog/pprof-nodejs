@@ -14,6 +14,7 @@
                         "sources": [
                             "bindings/profilers/heap.cc",
                             "bindings/profilers/near-oom.cc",
+                            "bindings/profilers/sampling-heap-pruner.cc",
                             "bindings/profilers/wall.cc",
                             "bindings/per-isolate-data.cc",
                             "bindings/thread-cpu-clock.cc",
@@ -41,6 +42,7 @@
                         "sources": [
                             "bindings/profilers/heap.cc",
                             "bindings/profilers/near-oom.cc",
+                            "bindings/profilers/sampling-heap-pruner.cc",
                             "bindings/profilers/wall.cc",
                             "bindings/per-isolate-data.cc",
                             "bindings/thread-cpu-clock.cc",
