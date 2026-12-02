@@ -16,6 +16,7 @@
 
 'use strict';
 
+import * as assert from 'assert';
 import * as v8 from 'v8';
 import {Profile} from 'pprof-format';
 
@@ -65,6 +66,18 @@ function inuseBytesFor(profile: Profile, fnName: string): number {
   return total;
 }
 
+function deadShortLivedChurn(): number {
+  let sink = 0;
+  for (let i = 0; i < 6; i++) {
+    const tmp = new Array<number>(CHUNK_SIZE / 8);
+    for (let j = 0; j < tmp.length; j += 1024) {
+      tmp[j] = i + j + 0.1;
+    }
+    sink += tmp[0];
+  }
+  return sink;
+}
+
 let callbackInvoked = false;
 heap.start(MB, 64, allocations);
 heap.monitorOutOfMemory(
@@ -78,8 +91,9 @@ heap.monitorOutOfMemory(
           st => profile.stringTable.strings[Number(st.type)],
         );
         const leakBytes = inuseBytesFor(profile, 'leak');
+        const deadBytes = inuseBytesFor(profile, 'deadShortLivedChurn');
         console.log(
-          `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leak=${leakBytes}`,
+          `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leak=${leakBytes}:dead=${deadBytes}`,
         );
         callbackInvoked = true;
         if (restartInCallback) {
@@ -99,7 +113,19 @@ heap.monitorOutOfMemory(
       : heap.CallbackMode.Async
     : undefined,
 );
-if (allocations) heap.profile();
+if (allocations) {
+  let warm = new Array<number>(CHUNK_SIZE / 8).fill(1.5);
+  assert.ok(warm.length > 0);
+  warm = [];
+  global.gc?.();
+  heap.profile();
+
+  // Allocate dead short-lived garbage and GC it so dead samples remain in V8's
+  // AllocationProfile tree when NearHeapLimit fires.
+  assert.ok(deadShortLivedChurn() >= 0);
+  global.gc?.();
+  global.gc?.();
+}
 
 const initialLimit = heapLimit();
 const retained: number[][] = [];

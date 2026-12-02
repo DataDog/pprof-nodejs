@@ -51,21 +51,50 @@ Local<Object> CreateAllocationObject(Local<Context> context,
 }  // namespace
 
 AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
-    const std::vector<AllocationProfile::Sample>& samples) {
+    const std::vector<AllocationProfile::Sample>& samples,
+    uint64_t* sample_id_watermark,
+    size_t* dead_count,
+    bool live_only) {
   AllocationProfileNodeStatsMap stats_by_node_id;
+  const uint64_t watermark = sample_id_watermark ? *sample_id_watermark : 0;
+  uint64_t max_sample_id = watermark;
+  size_t dead = 0;
+
   for (const auto& sample : samples) {
+    if (sample.sample_id > max_sample_id) {
+      max_sample_id = sample.sample_id;
+    }
+
 #if NODE_MAJOR_VERSION >= 26
     const bool live = sample.is_live;
 #else
     constexpr bool live = true;
 #endif
+    dead += !live;
+    if (live_only && !live) {
+      continue;
+    }
+    const bool is_new_alloc =
+        !sample_id_watermark || (sample.sample_id > watermark);
+
+    if (!live && !is_new_alloc) {
+      continue;
+    }
+
     auto& stats = stats_by_node_id[sample.node_id][sample.size];
     const uint64_t count = sample.count;
     const uint64_t bytes = count * static_cast<uint64_t>(sample.size);
-    stats.alloc_objects += count;
-    stats.alloc_space_bytes += bytes;
+    stats.alloc_objects += is_new_alloc ? count : 0;
+    stats.alloc_space_bytes += is_new_alloc ? bytes : 0;
     stats.inuse_objects += live ? count : 0;
     stats.inuse_space_bytes += live ? bytes : 0;
+  }
+
+  if (sample_id_watermark) {
+    *sample_id_watermark = max_sample_id;
+  }
+  if (dead_count) {
+    *dead_count = dead;
   }
 
   return stats_by_node_id;

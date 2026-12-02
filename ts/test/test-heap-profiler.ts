@@ -547,7 +547,7 @@ describe('foreign heap sampler', () => {
 describe('OOMMonitoring', () => {
   const CONFIGURED_HEAP_EXTENSION = String(64 * 1024 * 1024);
 
-  it('should dump an OOM profile after an allocation collection', async function () {
+  it('should dump a live-only OOM profile excluding dead churn in allocation mode', async function () {
     if (Number(process.versions.node.split('.')[0]) < 26) {
       this.skip();
     }
@@ -559,10 +559,35 @@ describe('OOMMonitoring', () => {
     );
     assert.ok(output.includes('NearHeapLimit(count=1)'), output);
     assert.ok(output.includes(':leak:'), output);
+    assert.ok(
+      !output.includes(':deadShortLivedChurn:'),
+      `dead churn must be excluded from OOM profile\n${output}`,
+    );
     assert.strictEqual(code, 0, output);
   });
 
-  it('should invoke async JS OOM callback in allocation mode with live-only profile', async function () {
+  function assertOomLiveOnlyCallbackOutput(output: string) {
+    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
+    assert.ok(
+      !output.includes(':deadShortLivedChurn:'),
+      `dead churn must be excluded from stderr OOM dump\n${output}`,
+    );
+    const match = output.match(
+      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+):dead=(\d+)/,
+    );
+    if (!match) {
+      throw new Error(`expected oom-callback summary in output\n${output}`);
+    }
+    assert.ok(Number(match[1]) > 0, `expected samples > 0\n${output}`);
+    assert.ok(Number(match[2]) > 0, `expected leak inuse_space > 0\n${output}`);
+    assert.strictEqual(
+      Number(match[3]),
+      0,
+      `expected deadShortLivedChurn inuse_space === 0\n${output}`,
+    );
+  }
+
+  it('should invoke OOM Async JS callback with a live-only profile excluding dead churn in allocation mode', async function () {
     if (Number(process.versions.node.split('.')[0]) < 26) {
       this.skip();
     }
@@ -572,23 +597,11 @@ describe('OOMMonitoring', () => {
       CONFIGURED_HEAP_EXTENSION,
       'allocations-callback',
     );
-    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
-    assert.ok(
-      output.includes('oom-callback:inuse_objects,inuse_space:'),
-      output,
-    );
-    const match = output.match(
-      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+)/,
-    );
-    if (!match) {
-      throw new Error(output);
-    }
-    assert.ok(Number(match[1]) > 0, output);
-    assert.ok(Number(match[2]) > 0, output);
+    assertOomLiveOnlyCallbackOutput(output);
     assert.strictEqual(code, 0, output);
   });
 
-  it('should invoke interrupt JS OOM callback in allocation mode with live-only profile', async function () {
+  it('should invoke OOM Interrupt JS callback with a live-only profile excluding dead churn in allocation mode', async function () {
     if (Number(process.versions.node.split('.')[0]) < 26) {
       this.skip();
     }
@@ -598,19 +611,7 @@ describe('OOMMonitoring', () => {
       CONFIGURED_HEAP_EXTENSION,
       'allocations-interrupt',
     );
-    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
-    assert.ok(
-      output.includes('oom-callback:inuse_objects,inuse_space:'),
-      output,
-    );
-    const match = output.match(
-      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+)/,
-    );
-    if (!match) {
-      throw new Error(output);
-    }
-    assert.ok(Number(match[1]) > 0, output);
-    assert.ok(Number(match[2]) > 0, output);
+    assertOomLiveOnlyCallbackOutput(output);
     assert.strictEqual(code, 0, output);
   });
 

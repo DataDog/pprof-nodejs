@@ -38,7 +38,8 @@ struct Node {
 };
 
 std::shared_ptr<Node> TranslateAllocationProfileToCpp(
-    v8::AllocationProfile::Node* node);
+    v8::AllocationProfile::Node* node,
+    const AllocationProfileNodeStatsMap* live_stats = nullptr);
 
 v8::Local<v8::Value> TranslateAllocationProfile(Node* node);
 v8::Local<v8::Value> TranslateAllocationProfile(
