@@ -15,6 +15,11 @@
  */
 
 #include "translate-heap-profile.hh"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
 #include <nan.h>
 #include "profile-translator.hh"
 
@@ -154,10 +159,53 @@ class HeapProfileTranslator : ProfileTranslator {
  public:
   HeapProfileTranslator() = default;
 };
-}  // namespace
 
-std::shared_ptr<Node> TranslateAllocationProfileToCpp(
-    v8::AllocationProfile::Node* node) {
+std::shared_ptr<Node> TranslateAllocationProfileToCppImpl(
+    v8::AllocationProfile::Node* node,
+    const AllocationProfileNodeStatsMap* live_stats,
+    bool is_root) {
+  std::vector<std::shared_ptr<Node>> children;
+  children.reserve(node->children.size());
+  for (auto& child : node->children) {
+    auto translated =
+        TranslateAllocationProfileToCppImpl(child, live_stats, false);
+    if (translated) {
+      children.push_back(std::move(translated));
+    }
+  }
+
+  std::vector<Node::Allocation> allocations;
+  if (live_stats) {
+    auto it = live_stats->find(node->node_id);
+    if (it != live_stats->end()) {
+      allocations.reserve(it->second.size());
+      for (const auto& entry : it->second) {
+        if (entry.second.inuse_objects > 0) {
+          const uint64_t capped =
+              std::min<uint64_t>(entry.second.inuse_objects,
+                                 std::numeric_limits<unsigned int>::max());
+          allocations.push_back(
+              {entry.first, static_cast<unsigned int>(capped)});
+        }
+      }
+      if (allocations.size() > 1) {
+        std::sort(allocations.begin(),
+                  allocations.end(),
+                  [](const Node::Allocation& a, const Node::Allocation& b) {
+                    return a.size < b.size;
+                  });
+      }
+    }
+    if (!is_root && allocations.empty() && children.empty()) {
+      return nullptr;
+    }
+  } else {
+    allocations.reserve(node->allocations.size());
+    for (auto& allocation : node->allocations) {
+      allocations.push_back(allocation);
+    }
+  }
+
   auto new_node = std::make_shared<Node>();
   new_node->line_number = node->line_number;
   new_node->column_number = node->column_number;
@@ -166,17 +214,16 @@ std::shared_ptr<Node> TranslateAllocationProfileToCpp(
   new_node->name.assign(*name, name.length());
   Nan::Utf8String script_name(node->script_name);
   new_node->script_name.assign(*script_name, script_name.length());
-
-  new_node->children.reserve(node->children.size());
-  for (auto& child : node->children) {
-    new_node->children.push_back(TranslateAllocationProfileToCpp(child));
-  }
-
-  new_node->allocations.reserve(node->allocations.size());
-  for (auto& allocation : node->allocations) {
-    new_node->allocations.push_back(allocation);
-  }
+  new_node->children = std::move(children);
+  new_node->allocations = std::move(allocations);
   return new_node;
+}
+}  // namespace
+
+std::shared_ptr<Node> TranslateAllocationProfileToCpp(
+    v8::AllocationProfile::Node* node,
+    const AllocationProfileNodeStatsMap* live_stats) {
+  return TranslateAllocationProfileToCppImpl(node, live_stats, true);
 }
 
 v8::Local<v8::Value> TranslateAllocationProfile(
