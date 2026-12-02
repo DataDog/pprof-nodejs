@@ -40,7 +40,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "node-gyp-build": "^4.8.4",
-    "pprof-format": "^2.4.0",
+    "pprof-format": "^2.4.1",
     "source-map": "^0.8.0"
   },
   "devDependencies": {
@@ -66,14 +66,6 @@
   },
   "files": [
     "out/src",
-    "out/third_party/cloud-debug-nodejs",
-    "proto",
-    "package-lock.json",
-    "package.json",
-    "README.md",
-    "scripts/preinstall.js",
-    "scripts/require-package-json.js",
-    "scripts/should_rebuild.js",
     "prebuilds"
   ],
   "nyc": {
