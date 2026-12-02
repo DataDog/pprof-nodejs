@@ -353,9 +353,10 @@ size_t NearHeapLimit(void* data,
       isolate->GetHeapProfiler()->GetAllocationProfile()};
   if (profile) {
 #if NODE_MAJOR_VERSION >= 26
-    if (state->allocations) {
-      // In allocation mode V8 retains dead samples in node->allocations;
-      // derive live-only counts from GetSamples() for the OOM report.
+    if (state->pruner.IsActive()) {
+      // In allocation mode V8 retains dead samples in node->allocations until
+      // Prune() runs; derive live-only counts from GetSamples() without
+      // mutating the pruner's watermark or pruning inside NearHeapLimit.
       const auto live_stats = BuildAllocationStatsByNodeId(
           profile->GetSamples(), nullptr, nullptr, /*live_only=*/true);
       state->profile =

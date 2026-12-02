@@ -19,8 +19,8 @@ import {Profile} from 'pprof-format';
 import {
   getAllocationProfile,
   startSamplingHeapProfiler,
-  restartSamplingHeapProfiler,
   stopSamplingHeapProfiler,
+  usesInPlacePruner,
   monitorOutOfMemory as monitorOutOfMemoryImported,
 } from './heap-profiler-bindings';
 import {
@@ -43,8 +43,14 @@ import {isMainThread} from 'worker_threads';
 
 let enabled = false;
 let heapIntervalBytes = 0;
-let heapStackDepth = 0;
 let startedWithAllocations = false;
+
+function isAllocationMode(): boolean {
+  if (startedWithAllocations && !usesInPlacePruner()) {
+    startedWithAllocations = false;
+  }
+  return startedWithAllocations;
+}
 
 /*
  * Collects a heap profile when heapProfiler is enabled. Otherwise throws
@@ -58,7 +64,9 @@ export function v8Profile():
   if (!enabled) {
     throw new Error('Heap profiler is not enabled.');
   }
-  return getAllocationProfile();
+  const root = getAllocationProfile();
+  isAllocationMode();
+  return root;
 }
 
 /**
@@ -74,14 +82,14 @@ export function profile(
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
-  return collectProfile(root =>
-    convertProfile(
-      root,
-      ignoreSamplePath,
-      sourceMapper,
-      generateLabels,
-      columnNumbers,
-    ),
+  const {root, allocations} = collectProfile();
+  return convertProfileWithMode(
+    root,
+    allocations,
+    ignoreSamplePath,
+    sourceMapper,
+    generateLabels,
+    columnNumbers,
   );
 }
 
@@ -94,48 +102,51 @@ export type HeapProfileCaptureOptions = Pick<
 /**
  * Like profile(), but captures the profile to be visited later, instead of
  * serializing it as pprof: see {@link CapturedProfile}. Collecting the profile
- * from V8, and in allocation mode restarting sampling, happens now.
+ * from V8, and in allocation mode pruning dead samples, happens now.
  * `generateLabels` runs when the profile is visited. Throws if heap profiler
  * is not enabled.
  */
 export function capture(
   options: HeapProfileCaptureOptions = {},
 ): CapturedProfile {
-  return collectProfile(root => {
-    const profile = addExternalMemoryNode(root, startedWithAllocations);
-    const normalizerOptions: HeapProfileNormalizerOptions = {
-      ...options,
-      startTimeNanos: BigInt(Date.now()) * 1_000_000n,
-      intervalBytes: heapIntervalBytes,
-      allocations: startedWithAllocations,
-    };
-    return {
-      visit: visitor => visitHeapProfile(profile, visitor, normalizerOptions),
-    };
-  });
+  const {root, allocations} = collectProfile();
+  const profile = addExternalMemoryNode(root, allocations);
+  const normalizerOptions: HeapProfileNormalizerOptions = {
+    ...options,
+    startTimeNanos: BigInt(Date.now()) * 1_000_000n,
+    intervalBytes: heapIntervalBytes,
+    allocations,
+  };
+  return {
+    visit: visitor => visitHeapProfile(profile, visitor, normalizerOptions),
+  };
 }
 
-function collectProfile<T>(
-  processProfile: (
-    root: AllocationProfileNode | AllocationProfileNodeWithStats,
-  ) => T,
-): T {
+function collectProfile(): {
+  root: AllocationProfileNode | AllocationProfileNodeWithStats;
+  allocations: boolean;
+} {
+  const allocations = isAllocationMode();
   const root = v8Profile();
-  try {
-    return processProfile(root);
-  } finally {
-    // In allocation mode V8 keeps every sampled object (live + collected-by-GC)
-    // in an append-only buffer that's only freed by stopping V8 sampling.
-    // Without this reset, each call to getAllocationProfile re-reads the entire
-    // history, so alloc_* totals grow linearly with wall-clock time and V8's
-    // internal sample buffer leaks for the lifetime of the process. Reset even
-    // if processing throws: the collected window is consumed either way, so it
-    // isn't counted again by the next collection. Preserve OOM monitoring
-    // when starting the next sampling interval.
-    if (startedWithAllocations) {
-      restartSamplingHeapProfiler(heapIntervalBytes, heapStackDepth, true);
+  return {root, allocations: hasAllocationStats(root) ?? allocations};
+}
+
+function hasAllocationStats(
+  rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+): boolean | undefined {
+  const stack: Array<AllocationProfileNode | AllocationProfileNodeWithStats> = [
+    rootNode,
+  ];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.allocations.length > 0) {
+      return 'inuseObjects' in node.allocations[0];
+    }
+    for (const child of node.children) {
+      stack.push(child);
     }
   }
+  return undefined;
 }
 
 function convertProfileWithMode(
@@ -166,9 +177,10 @@ export function convertProfile(
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
+  const allocations = hasAllocationStats(rootNode) ?? startedWithAllocations;
   return convertProfileWithMode(
     rootNode,
-    startedWithAllocations,
+    allocations,
     ignoreSamplePath,
     sourceMapper,
     generateLabels,
@@ -242,10 +254,9 @@ export function start(
       `Heap profiler is already started  with intervalBytes ${heapIntervalBytes} and stackDepth ${stackDepth}`,
     );
   }
-  heapIntervalBytes = intervalBytes;
-  heapStackDepth = stackDepth;
-  startedWithAllocations = allocations;
   startSamplingHeapProfiler(intervalBytes, stackDepth, allocations);
+  heapIntervalBytes = intervalBytes;
+  startedWithAllocations = allocations && usesInPlacePruner();
   enabled = true;
 }
 
