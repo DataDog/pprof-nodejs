@@ -17,13 +17,26 @@
 'use strict';
 
 import * as v8 from 'v8';
+import {Profile} from 'pprof-format';
 
 import {heap, HeapLimitExtensionSize} from '../src/index';
 
 const MB = 1024 * 1024;
 const CHUNK_SIZE = 4 * MB;
 const MAX_CHUNKS = 64;
-const allocations = process.argv[3] === 'allocations';
+const mode = process.argv[3] || '';
+const allocations =
+  mode === 'allocations' ||
+  mode === 'allocations-callback' ||
+  mode === 'allocations-interrupt' ||
+  mode === 'allocations-restart';
+const withCallback =
+  mode === 'allocations-callback' ||
+  mode === 'allocations-interrupt' ||
+  mode === 'allocations-restart';
+const useInterrupt =
+  mode === 'allocations-interrupt' || mode === 'allocations-restart';
+const restartInCallback = mode === 'allocations-restart';
 const heapLimitExtensionSize: HeapLimitExtensionSize =
   process.argv[2] === 'auto' ? 'auto' : Number(process.argv[2] || 0);
 
@@ -31,8 +44,61 @@ function heapLimit() {
   return v8.getHeapStatistics().heap_size_limit;
 }
 
+function inuseBytesFor(profile: Profile, fnName: string): number {
+  const st = profile.stringTable.strings;
+  const fnById = new Map(
+    profile.function.map(f => [Number(f.id), st[Number(f.name)]]),
+  );
+  const locById = new Map(
+    profile.location.map(l => [
+      Number(l.id),
+      l.line.map(ln => fnById.get(Number(ln.functionId))),
+    ]),
+  );
+  let total = 0;
+  for (const s of profile.sample) {
+    const names = s.locationId.flatMap(id => locById.get(Number(id)) || []);
+    if (names.includes(fnName)) {
+      total += Number(s.value[1]);
+    }
+  }
+  return total;
+}
+
+let callbackInvoked = false;
 heap.start(MB, 64, allocations);
-heap.monitorOutOfMemory(heapLimitExtensionSize, 1, allocations);
+heap.monitorOutOfMemory(
+  heapLimitExtensionSize,
+  1,
+  allocations,
+  undefined,
+  withCallback
+    ? profile => {
+        const sampleTypes = profile.sampleType.map(
+          st => profile.stringTable.strings[Number(st.type)],
+        );
+        const leakBytes = inuseBytesFor(profile, 'leak');
+        console.log(
+          `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leak=${leakBytes}`,
+        );
+        callbackInvoked = true;
+        if (restartInCallback) {
+          heap.stop();
+          heap.start(MB, 64, false);
+          return;
+        }
+        if (useInterrupt) {
+          heap.stop();
+        }
+        process.exit(0);
+      }
+    : undefined,
+  withCallback
+    ? useInterrupt
+      ? heap.CallbackMode.Interrupt
+      : heap.CallbackMode.Async
+    : undefined,
+);
 if (allocations) heap.profile();
 
 const initialLimit = heapLimit();
@@ -49,7 +115,20 @@ function leak() {
   const limit = heapLimit();
   if (limit !== initialLimit) {
     console.log(`limit ${limit}`);
-    process.exit(0);
+    if (restartInCallback && callbackInvoked) {
+      // Verify the newly restarted profiler survived ~HeapProfilerState of the
+      // previous session after the InterruptCallback returned.
+      const postRestart = heap.profile();
+      console.log(`post-restart-samples:${postRestart.sample.length}`);
+      heap.stop();
+      process.exit(0);
+    }
+    if (!withCallback || callbackInvoked) {
+      process.exit(0);
+    }
+    // Wait briefly for the async OOM callback to fire on the event loop.
+    setTimeout(() => process.exit(callbackInvoked ? 0 : 2), 1000);
+    return;
   }
   if (chunks >= MAX_CHUNKS) {
     process.exit(0);

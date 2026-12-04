@@ -17,6 +17,7 @@
 #include "allocation-profile.hh"
 
 #include <algorithm>
+#include <optional>
 
 #include <node_version.h>
 
@@ -24,21 +25,27 @@ using namespace v8;
 
 namespace dd {
 namespace {
-Local<Object> CreateAllocationObject(Isolate* isolate,
+Local<Object> CreateAllocationObject(Local<Context> context,
+                                     Isolate* isolate,
+                                     const AllocationStatKeys& keys,
                                      const AllocationProfileNodeStats& stats) {
   Local<Object> alloc_obj = Object::New(isolate);
-  Nan::Set(alloc_obj,
-           String::NewFromUtf8Literal(isolate, "inuseObjects"),
-           Number::New(isolate, static_cast<double>(stats.inuse_objects)));
-  Nan::Set(alloc_obj,
-           String::NewFromUtf8Literal(isolate, "inuseSpaceBytes"),
-           Number::New(isolate, static_cast<double>(stats.inuse_space_bytes)));
-  Nan::Set(alloc_obj,
-           String::NewFromUtf8Literal(isolate, "allocObjects"),
-           Number::New(isolate, static_cast<double>(stats.alloc_objects)));
-  Nan::Set(alloc_obj,
-           String::NewFromUtf8Literal(isolate, "allocSpaceBytes"),
-           Number::New(isolate, static_cast<double>(stats.alloc_space_bytes)));
+  (void)alloc_obj->CreateDataProperty(
+      context,
+      keys.inuse_objects,
+      Number::New(isolate, static_cast<double>(stats.inuse_objects)));
+  (void)alloc_obj->CreateDataProperty(
+      context,
+      keys.inuse_space_bytes,
+      Number::New(isolate, static_cast<double>(stats.inuse_space_bytes)));
+  (void)alloc_obj->CreateDataProperty(
+      context,
+      keys.alloc_objects,
+      Number::New(isolate, static_cast<double>(stats.alloc_objects)));
+  (void)alloc_obj->CreateDataProperty(
+      context,
+      keys.alloc_space_bytes,
+      Number::New(isolate, static_cast<double>(stats.alloc_space_bytes)));
   return alloc_obj;
 }
 }  // namespace
@@ -47,53 +54,73 @@ AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
     const std::vector<AllocationProfile::Sample>& samples) {
   AllocationProfileNodeStatsMap stats_by_node_id;
   for (const auto& sample : samples) {
-    auto& stats = stats_by_node_id[sample.node_id][sample.size];
-    stats.alloc_objects += sample.count;
-
 #if NODE_MAJOR_VERSION >= 26
     const bool live = sample.is_live;
 #else
     constexpr bool live = true;
 #endif
-    if (live) {
-      stats.inuse_objects += sample.count;
-    }
-  }
-
-  for (auto& node_stats : stats_by_node_id) {
-    for (auto& size_stats : node_stats.second) {
-      const auto size = size_stats.first;
-      auto& stats = size_stats.second;
-      stats.inuse_space_bytes =
-          stats.inuse_objects * static_cast<uint64_t>(size);
-      stats.alloc_space_bytes =
-          stats.alloc_objects * static_cast<uint64_t>(size);
-    }
+    auto& stats = stats_by_node_id[sample.node_id][sample.size];
+    const uint64_t count = sample.count;
+    const uint64_t bytes = count * static_cast<uint64_t>(sample.size);
+    stats.alloc_objects += count;
+    stats.alloc_space_bytes += bytes;
+    stats.inuse_objects += live ? count : 0;
+    stats.inuse_space_bytes += live ? bytes : 0;
   }
 
   return stats_by_node_id;
 }
 
 Local<Array> TranslateAllocationStats(
-    Isolate* isolate, const AllocationProfileSizeStatsMap* allocation_stats) {
-  auto context = isolate->GetCurrentContext();
-
+    Isolate* isolate,
+    const AllocationProfileSizeStatsMap* allocation_stats,
+    const AllocationStatKeys* keys) {
   if (!allocation_stats || allocation_stats->empty()) {
     return Array::New(isolate, 0);
   }
 
-  std::vector<size_t> sizes;
-  sizes.reserve(allocation_stats->size());
-  for (const auto& allocation : *allocation_stats) {
-    sizes.push_back(allocation.first);
+  auto context = isolate->GetCurrentContext();
+  std::optional<AllocationStatKeys> local_keys;
+  if (!keys) {
+    local_keys.emplace(isolate);
+    keys = &*local_keys;
   }
-  std::sort(sizes.begin(), sizes.end());
 
-  Local<Array> arr = Array::New(isolate, sizes.size());
-  for (size_t i = 0; i < sizes.size(); i++) {
-    const auto size = sizes[i];
-    const auto& stats = allocation_stats->at(size);
-    arr->Set(context, i, CreateAllocationObject(isolate, stats)).Check();
+  if (allocation_stats->size() == 1) {
+    Local<Array> arr = Array::New(isolate, 1);
+    HandleScope inner_scope(isolate);
+    (void)arr->CreateDataProperty(
+        context,
+        0,
+        CreateAllocationObject(
+            context, isolate, *keys, allocation_stats->begin()->second));
+    return arr;
+  }
+
+  struct SizeEntry {
+    size_t size;
+    const AllocationProfileNodeStats* stats;
+  };
+  std::vector<SizeEntry> entries;
+  entries.reserve(allocation_stats->size());
+  for (const auto& allocation : *allocation_stats) {
+    entries.push_back({allocation.first, &allocation.second});
+  }
+  std::sort(
+      entries.begin(),
+      entries.end(),
+      [](const SizeEntry& a, const SizeEntry& b) { return a.size < b.size; });
+
+  Local<Array> arr = Array::New(isolate, entries.size());
+  for (size_t i = 0; i < entries.size(); i++) {
+    HandleScope inner_scope(isolate);
+    if (arr->CreateDataProperty(context,
+                                static_cast<uint32_t>(i),
+                                CreateAllocationObject(
+                                    context, isolate, *keys, *entries[i].stats))
+            .IsNothing()) {
+      return arr;
+    }
   }
 
   return arr;

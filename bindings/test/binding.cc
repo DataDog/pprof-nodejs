@@ -15,6 +15,7 @@
  */
 
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -69,6 +70,71 @@ void TestBuildAllocationStatsByNodeId(Tap& t) {
   const auto& node2_size100 = stats_by_node_id.at(2).at(100);
   t.equal(node2_size100.alloc_objects, static_cast<uint64_t>(7));
   t.equal(node2_size100.alloc_space_bytes, static_cast<uint64_t>(700));
+
+  // Verify 64-bit byte accumulation does not overflow 32-bit multiplication.
+  constexpr size_t kLargeSize = 1024 * 1024;
+  constexpr unsigned int kLargeCount = 5000;
+  std::vector<v8::AllocationProfile::Sample> large_samples = {
+      MakeAllocationSample(3, kLargeSize, kLargeCount, 5, true),
+  };
+  auto large_stats = dd::BuildAllocationStatsByNodeId(large_samples);
+  const auto& node3 = large_stats.at(3).at(kLargeSize);
+  const uint64_t expected_bytes =
+      static_cast<uint64_t>(kLargeSize) * static_cast<uint64_t>(kLargeCount);
+  t.equal(expected_bytes > std::numeric_limits<uint32_t>::max(), true);
+  t.equal(node3.alloc_space_bytes, expected_bytes);
+  t.equal(node3.inuse_space_bytes, expected_bytes);
+}
+
+void TestTranslateAllocationStats(Tap& t) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  auto context = isolate->GetCurrentContext();
+
+  auto get_num = [&](v8::Local<v8::Object> obj, const char* key) -> double {
+    auto k = v8::String::NewFromUtf8(isolate, key).ToLocalChecked();
+    return obj->Get(context, k)
+        .ToLocalChecked()
+        ->NumberValue(context)
+        .FromJust();
+  };
+
+  auto null_arr = dd::TranslateAllocationStats(isolate, nullptr);
+  t.equal(null_arr->Length(), static_cast<uint32_t>(0));
+
+  dd::AllocationProfileSizeStatsMap empty_map;
+  auto empty_arr = dd::TranslateAllocationStats(isolate, &empty_map);
+  t.equal(empty_arr->Length(), static_cast<uint32_t>(0));
+
+  // Single-bucket fast path (size() == 1).
+  dd::AllocationProfileSizeStatsMap single_map;
+  single_map[128] = {3, 7, 384, 896};
+  auto single_arr = dd::TranslateAllocationStats(isolate, &single_map);
+  t.equal(single_arr->Length(), static_cast<uint32_t>(1));
+  auto single_obj =
+      single_arr->Get(context, 0).ToLocalChecked().As<v8::Object>();
+  t.equal(get_num(single_obj, "inuseObjects"), 3.0);
+  t.equal(get_num(single_obj, "inuseSpaceBytes"), 384.0);
+  t.equal(get_num(single_obj, "allocObjects"), 7.0);
+  t.equal(get_num(single_obj, "allocSpaceBytes"), 896.0);
+
+  // Multi-bucket ascending sort by size, with explicit AllocationStatKeys.
+  dd::AllocationProfileSizeStatsMap multi_map;
+  multi_map[512] = {3, 30, 1536, 15360};
+  multi_map[32] = {1, 10, 32, 320};
+  multi_map[128] = {2, 20, 256, 2560};
+  const dd::AllocationStatKeys keys(isolate);
+  auto multi_arr = dd::TranslateAllocationStats(isolate, &multi_map, &keys);
+  t.equal(multi_arr->Length(), static_cast<uint32_t>(3));
+
+  auto obj0 = multi_arr->Get(context, 0).ToLocalChecked().As<v8::Object>();
+  auto obj1 = multi_arr->Get(context, 1).ToLocalChecked().As<v8::Object>();
+  auto obj2 = multi_arr->Get(context, 2).ToLocalChecked().As<v8::Object>();
+  t.equal(get_num(obj0, "inuseObjects"), 1.0);
+  t.equal(get_num(obj0, "inuseSpaceBytes"), 32.0);
+  t.equal(get_num(obj1, "inuseObjects"), 2.0);
+  t.equal(get_num(obj1, "inuseSpaceBytes"), 256.0);
+  t.equal(get_num(obj2, "inuseObjects"), 3.0);
+  t.equal(get_num(obj2, "inuseSpaceBytes"), 1536.0);
 }
 }  // namespace
 
@@ -87,6 +153,7 @@ NODE_MODULE_INIT(/* exports, module, context */) {
 
   std::unordered_map<std::string, std::function<void(Tap&)>> tests = {
       {"BuildAllocationStatsByNodeId", TestBuildAllocationStatsByNodeId},
+      {"TranslateAllocationStats", TestTranslateAllocationStats},
   };
 
   if (name.empty()) {

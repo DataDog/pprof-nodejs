@@ -16,8 +16,8 @@
 
 #pragma once
 
-#include <nan.h>
 #include <v8-profiler.h>
+#include <v8.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +33,23 @@ struct AllocationProfileNodeStats {
   uint64_t alloc_space_bytes = 0;
 };
 
+struct AllocationStatKeys {
+  v8::Local<v8::String> inuse_objects;
+  v8::Local<v8::String> inuse_space_bytes;
+  v8::Local<v8::String> alloc_objects;
+  v8::Local<v8::String> alloc_space_bytes;
+
+  explicit AllocationStatKeys(v8::Isolate* isolate)
+      : inuse_objects(v8::String::NewFromUtf8Literal(
+            isolate, "inuseObjects", v8::NewStringType::kInternalized)),
+        inuse_space_bytes(v8::String::NewFromUtf8Literal(
+            isolate, "inuseSpaceBytes", v8::NewStringType::kInternalized)),
+        alloc_objects(v8::String::NewFromUtf8Literal(
+            isolate, "allocObjects", v8::NewStringType::kInternalized)),
+        alloc_space_bytes(v8::String::NewFromUtf8Literal(
+            isolate, "allocSpaceBytes", v8::NewStringType::kInternalized)) {}
+};
+
 using AllocationProfileSizeStatsMap =
     std::unordered_map<size_t, AllocationProfileNodeStats>;
 using AllocationProfileNodeStatsMap =
@@ -43,6 +60,7 @@ AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
 
 v8::Local<v8::Array> TranslateAllocationStats(
     v8::Isolate* isolate,
-    const AllocationProfileSizeStatsMap* allocation_stats);
+    const AllocationProfileSizeStatsMap* allocation_stats,
+    const AllocationStatKeys* keys = nullptr);
 
 }  // namespace dd
