@@ -21,6 +21,7 @@ import * as v8 from 'v8';
 import {Profile} from 'pprof-format';
 
 import {heap, HeapLimitExtensionSize} from '../src/index';
+import {AllocationProfileNodeWithStats} from '../src/v8-types';
 
 const MB = 1024 * 1024;
 const CHUNK_SIZE = 4 * MB;
@@ -62,6 +63,24 @@ function inuseBytesFor(profile: Profile, fnName: string): number {
     if (names.includes(fnName)) {
       total += Number(s.value[1]);
     }
+  }
+  return total;
+}
+
+function allocSpaceBytesFor(
+  node: AllocationProfileNodeWithStats,
+  fnName: string,
+  matched = false,
+): number {
+  const isMatch = matched || node.name === fnName;
+  let total = 0;
+  if (isMatch) {
+    for (const a of node.allocations) {
+      total += a.allocSpaceBytes;
+    }
+  }
+  for (const child of node.children) {
+    total += allocSpaceBytesFor(child, fnName, isMatch);
   }
   return total;
 }
@@ -114,14 +133,20 @@ heap.monitorOutOfMemory(
     : undefined,
 );
 if (allocations) {
-  let warm = new Array<number>(CHUNK_SIZE / 8).fill(1.5);
-  assert.ok(warm.length > 0);
-  warm = [];
+  // Positive check: verify deadShortLivedChurn is actually sampled in V8's
+  // allocation profile before relying on its absence from the OOM report.
+  assert.ok(deadShortLivedChurn() >= 0);
   global.gc?.();
+  const sampled = heap.v8Profile() as AllocationProfileNodeWithStats;
+  assert.ok(
+    allocSpaceBytesFor(sampled, 'deadShortLivedChurn') > 0,
+    'expected deadShortLivedChurn to be sampled before OOM',
+  );
   heap.profile();
 
-  // Allocate dead short-lived garbage and GC it so dead samples remain in V8's
-  // AllocationProfile tree when NearHeapLimit fires.
+  // Allocate dead short-lived garbage again and GC it without collecting a
+  // profile, so unpruned dead samples remain in V8's AllocationProfile tree
+  // when NearHeapLimit fires.
   assert.ok(deadShortLivedChurn() >= 0);
   global.gc?.();
   global.gc?.();
