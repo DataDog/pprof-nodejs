@@ -41,8 +41,13 @@ PerIsolateData* PerIsolateData::For(v8::Isolate* isolate) {
   node::AddEnvironmentCleanupHook(
       isolate,
       [](void* data) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        per_isolate_data_.erase(static_cast<v8::Isolate*>(data));
+        // Extract under the lock and destroy outside so ~HeapProfilerState()
+        // (and V8's StopSamplingHeapProfiler()) never block other isolates.
+        std::unordered_map<v8::Isolate*, PerIsolateData>::node_type doomed;
+        {
+          const std::lock_guard<std::mutex> lock(mutex);
+          doomed = per_isolate_data_.extract(static_cast<v8::Isolate*>(data));
+        }
       },
       isolate);
 

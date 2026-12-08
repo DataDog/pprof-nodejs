@@ -126,6 +126,7 @@ NAN_METHOD(HeapProfiler::StopSamplingHeapProfiler) {
 // getAllocationProfile(): AllocationProfileNode
 NAN_METHOD(HeapProfiler::GetAllocationProfile) {
   auto isolate = info.GetIsolate();
+  // Deliberate by-value copy to pin HeapProfilerState for this call.
   auto state = PerIsolateData::For(isolate)->GetHeapProfilerState();
 
   std::unique_ptr<v8::AllocationProfile> profile(

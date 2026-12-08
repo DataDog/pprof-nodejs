@@ -509,9 +509,12 @@ describe('foreign heap sampler', () => {
     }
     // Verify JS enabled state was not wedged by the failed start calls.
     heapProfiler.start(64 * 1024, 64, false);
-    const p = heapProfiler.profile();
-    assert.ok(p.sampleType.length === 2);
-    heapProfiler.stop();
+    try {
+      const p = heapProfiler.profile();
+      assert.ok(p.sampleType.length === 2);
+    } finally {
+      heapProfiler.stop();
+    }
   });
 
   it('should ignore Object.prototype setters via CreateDataProperty during getAllocationProfile', () => {
@@ -536,8 +539,8 @@ describe('foreign heap sampler', () => {
       assert.ok(retained.length === 16);
       const root = heapProfiler.v8Profile();
       assert.ok(Array.isArray(root.children));
-      heapProfiler.stop();
     } finally {
+      heapProfiler.stop();
       delete (Object.prototype as Record<string, unknown>).children;
       delete (Object.prototype as Record<string, unknown>).inuseObjects;
     }

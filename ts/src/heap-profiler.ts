@@ -242,10 +242,10 @@ export function start(
       `Heap profiler is already started  with intervalBytes ${heapIntervalBytes} and stackDepth ${stackDepth}`,
     );
   }
+  startSamplingHeapProfiler(intervalBytes, stackDepth, allocations);
   heapIntervalBytes = intervalBytes;
   heapStackDepth = stackDepth;
   startedWithAllocations = allocations;
-  startSamplingHeapProfiler(intervalBytes, stackDepth, allocations);
   enabled = true;
 }
 
@@ -323,8 +323,8 @@ export function monitorOutOfMemory(
   let newCallback;
   if (typeof callback !== 'undefined') {
     newCallback = (profile: AllocationProfileNode) => {
-      // Near-OOM capture always translates live-only AllocationProfileNode
-      // entries, even when started with allocations = true.
+      // Near-OOM capture always translates AllocationProfileNode entries
+      // without allocation stats, even when started with allocations = true.
       callback(convertProfileWithMode(profile, false));
     };
   }
