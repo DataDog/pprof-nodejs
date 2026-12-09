@@ -35,8 +35,10 @@ namespace dd {
 class SamplingHeapPruner {
  public:
   // Starts V8 sampling in allocation mode and attaches if the internal layout
-  // matches. On unsupported platforms or layout mismatch, downgrades V8 to
-  // live-only mode (kSamplingNoFlags) leaving IsActive() == false.
+  // matches. No-op if already active. On unsupported platforms or layout
+  // mismatch, downgrades V8 to live-only mode (kSamplingNoFlags) leaving
+  // IsActive() == false. If V8 is already running a foreign sampler, leaves it
+  // untouched with IsActive() == false.
   void Start(v8::Isolate* isolate, uint64_t sample_interval, int stack_depth);
 
   // Verifies session continuity, builds allocation stats (filtering out old

@@ -38,9 +38,10 @@ constexpr v8::HeapProfiler::SamplingFlags kAllocationFlags =
         v8::HeapProfiler::kSamplingIncludeObjectsCollectedByMajorGC |
         v8::HeapProfiler::kSamplingIncludeObjectsCollectedByMinorGC);
 
-// HeapProfiler is 128-144 bytes across V8 14.6-15.8 with
-// sampling_heap_profiler_ at slot 9; scan 12 slots (96 bytes) for headroom.
+// In Node 26 / V8 14.6, sampling_heap_profiler_ is at slot 9. Scan 12 slots
+// and require idx == kExpectedSlot before dereferencing.
 constexpr int kScanSlots = 12;
+constexpr int kExpectedSlot = 9;
 
 // Read-only mirrors of V8's internal SamplingHeapProfiler &
 // GlobalHandles::Node (Node 26 / V8 14.6). std::map<int, int> matches sizeof of
@@ -96,13 +97,20 @@ struct V8GlobalNode {
 static_assert(sizeof(v8::Global<v8::Value>) == sizeof(void*),
               "Expected v8::Global to be pointer-sized");
 
-V8Profiler* CurrentProfiler(const void* slot, void* expected) {
+V8Profiler* CurrentProfiler(const void* slot,
+                            void* expected,
+                            uint64_t interval,
+                            int stack_depth) {
   if (!slot || !expected) return nullptr;
   uintptr_t cur = 0;
   std::memcpy(&cur, slot, sizeof(cur));
-  return cur == reinterpret_cast<uintptr_t>(expected)
-             ? static_cast<V8Profiler*>(expected)
-             : nullptr;
+  if (cur != reinterpret_cast<uintptr_t>(expected)) return nullptr;
+  auto* p = static_cast<V8Profiler*>(expected);
+  if (p->interval_ != interval || p->stack_depth_ != stack_depth ||
+      p->flags_ != kAllocationFlags) {
+    return nullptr;
+  }
+  return p;
 }
 
 const V8GlobalNode* AsGlobalNode(const v8::Global<v8::Value>& h) {
@@ -116,6 +124,7 @@ const V8GlobalNode* AsGlobalNode(const v8::Global<v8::Value>& h) {
 void SamplingHeapPruner::Start(v8::Isolate* isolate,
                                uint64_t sample_interval,
                                int stack_depth) {
+  if (IsActive()) return;
   Reset();
   if (sample_interval == 0) return;
   auto* hp = isolate->GetHeapProfiler();
@@ -141,7 +150,7 @@ void SamplingHeapPruner::Start(v8::Isolate* isolate,
       ++changed;
     }
   }
-  if (changed == 1) {
+  if (changed == 1 && idx == kExpectedSlot) {
     auto* p = reinterpret_cast<V8Profiler*>(after[idx]);
     // Validate fields in strictly ascending offset order before dereferencing
     // root_.name_ so a smaller libc++/libstdc++ layout fails early in-bounds.
@@ -159,9 +168,9 @@ void SamplingHeapPruner::Start(v8::Isolate* isolate,
     }
   }
 
-  // Layout mismatch on the sampler we just started (changed != 1 or field
-  // check failed): downgrade V8 immediately to live-only mode so GC'd samples
-  // are not retained without a pruner.
+  // Layout mismatch on the sampler we just started (changed != 1, unexpected
+  // slot, or field check failed): downgrade V8 immediately to live-only mode
+  // so GC'd samples are not retained without a pruner.
   DowngradeToLive(isolate);
 }
 
@@ -169,22 +178,32 @@ AllocationProfileNodeStatsMap SamplingHeapPruner::BuildStats(
     const std::vector<v8::AllocationProfile::Sample>& samples) {
   pending_downgrade_ = false;
   last_dead_count_ = 0;
+  uint64_t* watermark = nullptr;
   if (IsActive()) {
     // Verify session continuity and container layout before reusing watermark_.
-    auto* p = CurrentProfiler(slot_, profiler_);
-    if (!p || p->last_sample_id_ < watermark_ ||
-        p->samples_.size() != samples.size()) {
+    auto* p = CurrentProfiler(slot_, profiler_, interval_, stack_depth_);
+    if (!p || p->last_sample_id_ < watermark_) {
       slot_ = nullptr;
       profiler_ = nullptr;
       watermark_ = 0;
       pending_downgrade_ = true;
+    } else if (p->samples_.size() != samples.size()) {
+      // Session is still ours, so keep watermark_ for this final build even
+      // though we detach and downgrade on container layout mismatch.
+      slot_ = nullptr;
+      profiler_ = nullptr;
+      pending_downgrade_ = true;
+      watermark = &watermark_;
+    } else {
+      watermark = &watermark_;
     }
   }
-  return BuildAllocationStatsByNodeId(samples,
-                                      IsActive() ? &watermark_ : nullptr,
-                                      IsActive() ? &last_dead_count_ : nullptr);
+  return BuildAllocationStatsByNodeId(
+      samples, watermark, IsActive() ? &last_dead_count_ : nullptr);
 }
 
+// Reclaims V8's sampler into live-only mode (kSamplingNoFlags) after a runtime
+// mismatch (including mid-session replacement by an external tool).
 void SamplingHeapPruner::DowngradeToLive(v8::Isolate* isolate) {
   const uint64_t interval = interval_;
   const int depth = stack_depth_;
@@ -201,7 +220,7 @@ void SamplingHeapPruner::Prune(v8::Isolate* isolate) {
     DowngradeToLive(isolate);
     return;
   }
-  auto* p = CurrentProfiler(slot_, profiler_);
+  auto* p = CurrentProfiler(slot_, profiler_, interval_, stack_depth_);
   if (!p) {
     if (interval_ != 0) {
       DowngradeToLive(isolate);
@@ -283,6 +302,7 @@ namespace dd {
 void SamplingHeapPruner::Start(v8::Isolate* isolate,
                                uint64_t sample_interval,
                                int stack_depth) {
+  if (IsActive()) return;
   Reset();
   if (sample_interval == 0) return;
   // Unsupported platform/Node version: start V8 directly in live-only mode so

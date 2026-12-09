@@ -277,8 +277,11 @@ void TestSamplingHeapPrunerDowngrade(Tap& t) {
   t.equal(no_profile.get() == nullptr, true);
 
 #if !defined(_WIN32) && NODE_MAJOR_VERSION == 26
-  // Start -> BuildStats with mismatched synthetic sample count -> detaches and
-  // schedules pending downgrade -> Prune() downgrades V8 to live-only mode.
+  // Start -> second Start() is a no-op -> BuildStats with mismatched synthetic
+  // sample count -> detaches and schedules pending downgrade -> Prune()
+  // downgrades V8 to live-only mode.
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), true);
   pruner.Start(isolate, 64 * 1024, 32);
   t.equal(pruner.IsActive(), true);
 
