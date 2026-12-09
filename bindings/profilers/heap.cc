@@ -120,6 +120,9 @@ NAN_METHOD(HeapProfiler::GetAllocationProfile) {
   std::unique_ptr<v8::AllocationProfile> profile(
       isolate->GetHeapProfiler()->GetAllocationProfile());
   if (!profile) {
+    if (state) {
+      state->pruner.Reset();
+    }
     return Nan::ThrowError("Heap profiler is not enabled.");
   }
   // A non-null profile only proves V8's sampling heap profiler is running; it

@@ -40,10 +40,12 @@ import {
   GenerateAllocationLabelsFunction,
 } from './v8-types';
 import {isMainThread} from 'worker_threads';
+import {logger} from './logger';
 
 let enabled = false;
 let heapIntervalBytes = 0;
 let startedWithAllocations = false;
+let warnedAllocationFallback = false;
 
 function isAllocationMode(): boolean {
   if (startedWithAllocations && !usesInPlacePruner()) {
@@ -242,7 +244,9 @@ function addExternalMemoryNode(
  * @param stackDepth - maximum stack depth for samples collected.
  * @param allocations - include total allocation samples in the profile.
  *   Retains samples of objects collected by GC. Liveness reflects the most
- *   recent GC; collecting a profile does not force one. Requires Node.js >= 26.
+ *   recent GC; collecting a profile does not force one. Requires Node.js 26 on
+ *   non-Windows platforms; otherwise falls back to live-only mode (Node.js
+ *   < 26 throws).
  */
 export function start(
   intervalBytes: number,
@@ -257,6 +261,12 @@ export function start(
   startSamplingHeapProfiler(intervalBytes, stackDepth, allocations);
   heapIntervalBytes = intervalBytes;
   startedWithAllocations = allocations && usesInPlacePruner();
+  if (allocations && !startedWithAllocations && !warnedAllocationFallback) {
+    warnedAllocationFallback = true;
+    logger.warn(
+      'Allocation profiling is unavailable on this runtime; falling back to live-only heap profiling.',
+    );
+  }
   enabled = true;
 }
 
