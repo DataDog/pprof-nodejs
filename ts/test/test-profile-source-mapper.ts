@@ -868,6 +868,54 @@ describe('ProfileSourceMapper', () => {
     assert.equal(scriptReads.callCount, 4);
   });
 
+  it('preserves callback order and visitor IDs for distinct mapped frames', async () => {
+    const file = write('distinct.js', '//# sourceMappingURL=distinct.js.map\n');
+    write('distinct.js.map', map('distinct.ts', undefined, 'AAAA;AACA'));
+    const calls: Array<string | [string, number]> = [];
+    const mapper = new ProfileSourceMapper(root);
+
+    await mapper
+      .prepare(
+        capture([
+          [file, 1, 1],
+          [file, 2, 1],
+        ]),
+      )
+      .visit({
+        metadata() {
+          calls.push('metadata');
+        },
+        frame(frame) {
+          assert.equal(frame.file, path.join(root, 'distinct.ts'));
+          assert.ok(frame.line !== undefined);
+          calls.push(['frame', frame.line]);
+          return 100 + frame.line;
+        },
+        stack(frames) {
+          assert.equal(frames.length, 1);
+          calls.push(['stack', frames[0]]);
+          return 200 + frames[0];
+        },
+        sample(sample) {
+          calls.push(['sample', sample.stackId]);
+        },
+        end() {
+          calls.push('end');
+        },
+      });
+
+    assert.deepEqual(calls, [
+      'metadata',
+      ['frame', 2],
+      ['stack', 102],
+      ['sample', 302],
+      ['frame', 1],
+      ['stack', 101],
+      ['sample', 301],
+      'end',
+    ]);
+  });
+
   it('matches eager output for adjacent, inline and missing maps', async () => {
     const main = write('main.js', '//# sourceMappingURL=main.js.map\n');
     write('main.js.map', map('main.ts'));

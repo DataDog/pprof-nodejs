@@ -114,51 +114,67 @@ function visitResolved(
   events: Event[],
 ): VisitResult {
   const framesByIdentity = new Map<string, number>();
-  const frameIndices: number[] = [];
-  const frameIds: number[] = [];
-  const stacksByIdentity = new Map<string, number>();
+  const frameIndices = new Array<number>(frames.length);
+  const frameIds = new Array<number>(frames.length);
   const stackIds: number[] = [];
   let hasMissingMapFiles = false;
+  let mergedFrames = false;
 
+  for (let index = 0; index < frames.length; index++) {
+    const raw = frames[index];
+    const loc = resolved[index];
+    const frame =
+      loc === undefined || loc === raw
+        ? raw
+        : {
+            name: loc.name,
+            file: loc.file || '',
+            line: loc.line,
+            column: loc.column,
+            scriptId: raw.scriptId,
+            missingMapFile: loc.missingMapFile === true,
+          };
+    if (frame.missingMapFile) hasMissingMapFiles = true;
+    const key = isGeneratedLocation(raw)
+      ? mappedFrameKey(frame.scriptId, frame, frame.file)
+      : undefined;
+    const representative =
+      key === undefined ? undefined : framesByIdentity.get(key);
+    if (representative !== undefined) {
+      frameIndices[index] = representative;
+      mergedFrames = true;
+    } else {
+      frames[index] = frame;
+      frameIndices[index] = index;
+      if (key !== undefined) framesByIdentity.set(key, index);
+    }
+  }
+
+  // Distinct input stacks can only converge when source mapping merges frames.
+  const stacksByIdentity = mergedFrames ? new Map<string, number>() : undefined;
   for (const event of events) {
     if ('frame' in event) {
-      const raw = frames[event.frame];
-      const loc = resolved[event.frame];
-      const frame =
-        loc === undefined || loc === raw
-          ? raw
-          : {
-              name: loc.name,
-              file: loc.file || '',
-              line: loc.line,
-              column: loc.column,
-              scriptId: raw.scriptId,
-              missingMapFile: loc.missingMapFile === true,
-            };
-      if (frame.missingMapFile) hasMissingMapFiles = true;
-      const key = isGeneratedLocation(raw)
-        ? mappedFrameKey(frame.scriptId, frame, frame.file)
-        : undefined;
-      let index = key === undefined ? undefined : framesByIdentity.get(key);
-      if (index === undefined) {
-        index = frameIds.length;
-        frameIds.push(visitor.frame(frame));
-        if (key !== undefined) framesByIdentity.set(key, index);
+      const index = event.frame;
+      if (frameIndices[index] === index) {
+        frameIds[index] = visitor.frame(frames[index]);
       }
-      frameIndices.push(index);
     } else if ('stack' in event) {
       const stack = event.stack;
-      for (let index = 0; index < stack.length; index++) {
-        stack[index] = frameIndices[stack[index]];
+      let key: string | undefined;
+      let id: number | undefined;
+      if (stacksByIdentity !== undefined) {
+        for (let index = 0; index < stack.length; index++) {
+          stack[index] = frameIndices[stack[index]];
+        }
+        key = stack.join(',');
+        id = stacksByIdentity.get(key);
       }
-      const key = stack.join(',');
-      let id = stacksByIdentity.get(key);
       if (id === undefined) {
         for (let index = 0; index < stack.length; index++) {
           stack[index] = frameIds[stack[index]];
         }
         id = visitor.stack(stack);
-        stacksByIdentity.set(key, id);
+        if (key !== undefined) stacksByIdentity!.set(key, id);
       }
       stackIds.push(id);
     } else {
