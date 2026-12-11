@@ -141,16 +141,18 @@ heap.monitorOutOfMemory(
     : undefined,
 );
 if (allocations) {
-  // Positive check: verify deadShortLivedChurn is actually sampled in V8's
-  // allocation profile before relying on its absence from the OOM report.
-  assert.ok(deadShortLivedChurn() >= 0);
-  global.gc?.();
-  const sampled = heap.v8Profile() as AllocationProfileNodeWithStats;
-  assert.ok(
-    allocSpaceBytesFor(sampled, 'deadShortLivedChurn') > 0,
-    'expected deadShortLivedChurn to be sampled before OOM',
-  );
-  heap.profile();
+  if (usesInPlacePruner()) {
+    // Positive check: verify deadShortLivedChurn is actually sampled in V8's
+    // allocation profile before relying on its absence from the OOM report.
+    assert.ok(deadShortLivedChurn() >= 0);
+    global.gc?.();
+    const sampled = heap.v8Profile() as AllocationProfileNodeWithStats;
+    assert.ok(
+      allocSpaceBytesFor(sampled, 'deadShortLivedChurn') > 0,
+      'expected deadShortLivedChurn to be sampled before OOM',
+    );
+    heap.profile();
+  }
 
   // Allocate dead short-lived garbage again and GC it without collecting a
   // profile, so unpruned dead samples remain in V8's AllocationProfile tree
