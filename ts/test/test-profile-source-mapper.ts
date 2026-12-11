@@ -21,7 +21,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import {Script} from 'node:vm';
 import workerThreads from 'node:worker_threads';
 
 import * as sinon from 'sinon';
@@ -307,18 +306,24 @@ describe('ProfileSourceMapper', () => {
   });
 
   it('maps a native heap capture with an encoded file URL', async () => {
-    const source =
-      '(function allocate() {\n' +
-      '  return Array.from({length: 10000}, (_, index) => ({index}));\n' +
-      '})\n//# sourceMappingURL=alloc.mjs.map\n';
-    const file = write('path with spaces/alloc.mjs', source);
+    write(
+      'path with spaces/alloc.mjs',
+      'export function allocate() {\n' +
+        '  return Array.from({length: 10000}, (_, index) => ({index}));\n' +
+        '}\n//# sourceMappingURL=alloc.mjs.map\n',
+    );
     write(
       'path with spaces/alloc.mjs.map',
       map('alloc.ts', undefined, 'AAAA;AAAA;AAAA'),
     );
-    const allocate = new Script(source, {
-      filename: pathToFileURL(file).href,
-    }).runInThisContext() as () => Array<{index: number}>;
+    // Keep import() native when TypeScript emits this test as CommonJS.
+    const loader = write(
+      'load.cjs',
+      'module.exports = import("./path with spaces/alloc.mjs");\n',
+    );
+    const {allocate} = (await createRequire(__filename)(loader)) as {
+      allocate: () => Array<{index: number}>;
+    };
 
     heap.start(256, 64);
     try {
