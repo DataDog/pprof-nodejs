@@ -56,7 +56,10 @@ using AllocationProfileNodeStatsMap =
     std::unordered_map<uint32_t, AllocationProfileSizeStatsMap>;
 
 AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
-    const std::vector<v8::AllocationProfile::Sample>& samples);
+    const std::vector<v8::AllocationProfile::Sample>& samples,
+    uint64_t* sample_id_watermark = nullptr,
+    size_t* dead_count = nullptr,
+    bool live_only = false);
 
 v8::Local<v8::Array> TranslateAllocationStats(
     v8::Isolate* isolate,

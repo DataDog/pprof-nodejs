@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <node.h>
+#include <node_version.h>
 #include <v8-profiler.h>
 
 namespace dd {
@@ -349,7 +350,20 @@ size_t NearHeapLimit(void* data,
   std::unique_ptr<v8::AllocationProfile> profile{
       isolate->GetHeapProfiler()->GetAllocationProfile()};
   if (profile) {
+#if NODE_MAJOR_VERSION >= 26
+    if (state->allocations) {
+      // In allocation mode V8 retains dead samples in node->allocations;
+      // derive live-only counts from GetSamples() for the OOM report.
+      const auto live_stats = BuildAllocationStatsByNodeId(
+          profile->GetSamples(), nullptr, nullptr, /*live_only=*/true);
+      state->profile =
+          TranslateAllocationProfileToCpp(profile->GetRootNode(), &live_stats);
+    } else {
+      state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
+    }
+#else
     state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
+#endif
     if (state->dumpProfileOnStderr) {
       dumpAllocationProfile(stderr, state->profile.get());
     }
