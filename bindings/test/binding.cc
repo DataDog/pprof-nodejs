@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "nan.h"
 #include "node.h"
 #include "node_version.h"
+#include "profilers/sampling-heap-pruner.hh"
 #include "tap.h"
 #include "v8.h"
 
@@ -262,6 +264,52 @@ void TestTranslateAllocationStats(Tap& t) {
   t.equal(get_num(obj2, "inuseObjects"), 3.0);
   t.equal(get_num(obj2, "inuseSpaceBytes"), 1536.0);
 }
+
+void TestSamplingHeapPrunerDowngrade(Tap& t) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  auto* hp = isolate->GetHeapProfiler();
+
+  // interval == 0 must not start V8 or activate the pruner.
+  dd::SamplingHeapPruner pruner;
+  pruner.Start(isolate, 0, 64);
+  t.equal(pruner.IsActive(), false);
+  std::unique_ptr<v8::AllocationProfile> no_profile(hp->GetAllocationProfile());
+  t.equal(no_profile.get() == nullptr, true);
+
+#if !defined(_WIN32) && NODE_MAJOR_VERSION == 26
+  // Start -> second Start() is a no-op -> BuildStats with mismatched synthetic
+  // sample count -> detaches and schedules pending downgrade -> Prune()
+  // downgrades V8 to live-only mode.
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), true);
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), true);
+
+  std::vector<v8::AllocationProfile::Sample> synthetic = {
+      MakeAllocationSample(1, 64, 1, 1, true),
+  };
+  auto stats = pruner.BuildStats(synthetic);
+  t.equal(pruner.IsActive(), false);
+  t.equal(stats.at(1).at(64).inuse_objects, static_cast<uint64_t>(1));
+
+  pruner.Prune(isolate);
+  t.equal(pruner.IsActive(), false);
+  std::unique_ptr<v8::AllocationProfile> downgraded_profile(
+      hp->GetAllocationProfile());
+  t.equal(downgraded_profile.get() != nullptr, true);
+  downgraded_profile.reset();
+  pruner.Reset();
+  hp->StopSamplingHeapProfiler();
+
+  // Start() when V8's sampler is already running must leave IsActive() false.
+  t.equal(hp->StartSamplingHeapProfiler(
+              64 * 1024, 32, v8::HeapProfiler::kSamplingNoFlags),
+          true);
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), false);
+  hp->StopSamplingHeapProfiler();
+#endif
+}
 }  // namespace
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -282,6 +330,7 @@ NODE_MODULE_INIT(/* exports, module, context */) {
       {"BuildAllocationStatsWithWatermark",
        TestBuildAllocationStatsWithWatermark},
       {"TranslateAllocationStats", TestTranslateAllocationStats},
+      {"SamplingHeapPrunerDowngrade", TestSamplingHeapPrunerDowngrade},
   };
 
   if (name.empty()) {

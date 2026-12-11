@@ -30,14 +30,13 @@ class HeapProfiler {
   // stopSamplingHeapProfiler()
   static NAN_METHOD(StopSamplingHeapProfiler);
 
-  // Restart V8 sampling while preserving OOM monitoring.
-  static NAN_METHOD(RestartSamplingHeapProfiler);
-
   // Signature:
   // getAllocationProfile(): AllocationProfileNode
   static NAN_METHOD(GetAllocationProfile);
 
   static NAN_METHOD(MonitorOutOfMemory);
+
+  static NAN_METHOD(UsesInPlacePruner);
 
   static NAN_MODULE_INIT(Init);
 };

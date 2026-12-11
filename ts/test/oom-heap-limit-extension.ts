@@ -21,6 +21,7 @@ import * as v8 from 'v8';
 import {Profile} from 'pprof-format';
 
 import {heap, HeapLimitExtensionSize} from '../src/index';
+import {usesInPlacePruner} from '../src/heap-profiler-bindings';
 import {AllocationProfileNodeWithStats} from '../src/v8-types';
 
 const MB = 1024 * 1024;
@@ -99,6 +100,13 @@ function deadShortLivedChurn(): number {
 
 let callbackInvoked = false;
 heap.start(MB, 64, allocations);
+if (
+  allocations &&
+  process.platform !== 'win32' &&
+  Number(process.versions.node.split('.')[0]) === 26
+) {
+  assert.strictEqual(usesInPlacePruner(), true);
+}
 heap.monitorOutOfMemory(
   heapLimitExtensionSize,
   1,
@@ -133,16 +141,18 @@ heap.monitorOutOfMemory(
     : undefined,
 );
 if (allocations) {
-  // Positive check: verify deadShortLivedChurn is actually sampled in V8's
-  // allocation profile before relying on its absence from the OOM report.
-  assert.ok(deadShortLivedChurn() >= 0);
-  global.gc?.();
-  const sampled = heap.v8Profile() as AllocationProfileNodeWithStats;
-  assert.ok(
-    allocSpaceBytesFor(sampled, 'deadShortLivedChurn') > 0,
-    'expected deadShortLivedChurn to be sampled before OOM',
-  );
-  heap.profile();
+  if (usesInPlacePruner()) {
+    // Positive check: verify deadShortLivedChurn is actually sampled in V8's
+    // allocation profile before relying on its absence from the OOM report.
+    assert.ok(deadShortLivedChurn() >= 0);
+    global.gc?.();
+    const sampled = heap.v8Profile() as AllocationProfileNodeWithStats;
+    assert.ok(
+      allocSpaceBytesFor(sampled, 'deadShortLivedChurn') > 0,
+      'expected deadShortLivedChurn to be sampled before OOM',
+    );
+    heap.profile();
+  }
 
   // Allocate dead short-lived garbage again and GC it without collecting a
   // profile, so unpruned dead samples remain in V8's AllocationProfile tree
