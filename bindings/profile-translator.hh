@@ -56,13 +56,13 @@ class ProfileTranslator {
   v8::Maybe<bool> Set(v8::Local<v8::Array> arr,
                       uint32_t index,
                       v8::Local<v8::Value> value) {
-    return arr->Set(context, index, value);
+    return arr->CreateDataProperty(context, index, value);
   }
 
   v8::Maybe<bool> Set(v8::Local<v8::Object> obj,
-                      v8::Local<v8::Value> key,
+                      v8::Local<v8::Name> key,
                       v8::Local<v8::Value> value) {
-    return obj->Set(context, key, value);
+    return obj->CreateDataProperty(context, key, value);
   }
 
   ProfileTranslator() = default;

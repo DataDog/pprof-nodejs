@@ -343,11 +343,9 @@ size_t NearHeapLimit(void* data,
     }
   }
   // GetAllocationProfile returns null when V8's sampling heap profiler isn't
-  // running, and that can happen while this callback is still installed:
-  // HeapProfilerCleanupHook stops V8's sampler without touching our state, so
-  // between that hook and the isolate actually going away we stay registered
-  // with nothing to sample. The heap-limit bookkeeping below still has to run,
-  // so skip only the profile-dependent work.
+  // running (for instance if an external caller stopped it while this callback
+  // remained installed). The heap-limit bookkeeping below still has to run, so
+  // skip only the profile-dependent work.
   std::unique_ptr<v8::AllocationProfile> profile{
       isolate->GetHeapProfiler()->GetAllocationProfile()};
   if (profile) {
