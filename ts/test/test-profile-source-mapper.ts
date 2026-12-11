@@ -339,6 +339,150 @@ describe('ProfileSourceMapper', () => {
     }
   });
 
+  for (const mode of ['eager', 'on-demand']) {
+    it(`maps native samples with a differently cased filename in ${mode} mode`, async function () {
+      write(
+        'Build/Scripts/Allocate.cjs',
+        'module.exports = function allocate() {\n' +
+          '  return Array.from({length: 10000}, (_, index) => ({index}));\n' +
+          '};\n//# sourceMappingURL=Allocate.cjs.map\n',
+      );
+      write(
+        'Build/Scripts/Allocate.cjs.map',
+        map('allocate.ts', undefined, 'AAAA;AAAA;AAAA'),
+      );
+      const searchDir = fs.realpathSync.native(path.join(root, 'Build'));
+      const alias = path.join(
+        path.dirname(searchDir),
+        'build',
+        'scripts',
+        'allocate.CJS',
+      );
+      if (!fs.existsSync(alias)) this.skip();
+
+      const sourceMapper =
+        mode === 'eager' ? await SourceMapper.create([searchDir]) : undefined;
+      const allocate = createRequire(__filename)(alias) as () => Array<{
+        index: number;
+      }>;
+      const output = new PprofProfileBuilder();
+      heap.start(256, 64);
+      try {
+        const retained = allocate();
+        const profile = heap.capture({sourceMapper});
+        if (sourceMapper === undefined) {
+          await new ProfileSourceMapper(searchDir)
+            .prepare(profile)
+            .visit(output.visitor());
+        } else {
+          profile.visit(output.visitor());
+          assert.ok(sourceMapper.hasMappingInfo(alias));
+        }
+
+        assert.equal(retained.length, 10000);
+        assert.ok(
+          output
+            .build()
+            .stringTable.strings.includes(
+              path.join(searchDir, 'Scripts', 'allocate.ts'),
+            ),
+        );
+      } finally {
+        heap.stop();
+      }
+    });
+  }
+
+  it('keeps files with an on-disk uppercase extension unmapped', async () => {
+    const file = write('app.CJS', '//# sourceMappingURL=app.CJS.map\n');
+    write('app.CJS.map', map('original.ts'));
+
+    const reads = sinon.spy(fs.promises, 'open');
+    const output = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[file, 1, 1]]))
+      .visit(output.visitor());
+
+    assert.equal(reads.callCount, 0);
+    assert.ok(output.build().stringTable.strings.includes(file));
+  });
+
+  it('keeps scripts reached through case aliases of excluded directories unmapped', async function () {
+    write('node_modules/ignored.cjs', '//# sourceMappingURL=ignored.cjs.map\n');
+    write('node_modules/ignored.cjs.map', map('ignored.ts'));
+    const alias = path.join(root, 'NODE_MODULES', 'ignored.cjs');
+    if (!fs.existsSync(alias)) this.skip();
+
+    const reads = sinon.spy(fs.promises, 'open');
+    const output = new PprofProfileBuilder();
+    await new ProfileSourceMapper(root)
+      .prepare(capture([[alias, 1, 1]]))
+      .visit(output.visitor());
+
+    assert.equal(reads.callCount, 0);
+    assert.ok(output.build().stringTable.strings.includes(alias));
+  });
+
+  for (const kind of ['directory', 'symlink']) {
+    it(`excludes a distinct ${kind} with the same folded name as the root`, async function () {
+      const file = write(
+        'Allowed/app.cjs',
+        '//# sourceMappingURL=app.cjs.map\n',
+      );
+      write('Allowed/app.cjs.map', map('allowed.ts'));
+      const approved = path.dirname(file);
+      const alias = path.join(root, 'allowed');
+      if (fs.existsSync(alias)) this.skip();
+
+      if (kind === 'symlink') {
+        fs.symlinkSync(approved, alias, 'junction');
+      } else {
+        write('allowed/app.cjs', '//# sourceMappingURL=app.cjs.map\n');
+        write('allowed/app.cjs.map', map('outside.ts'));
+      }
+
+      const input = path.join(alias, 'app.cjs');
+      const reads = sinon.spy(fs.promises, 'open');
+      const output = new PprofProfileBuilder();
+      await new ProfileSourceMapper(approved)
+        .prepare(capture([[input, 1, 1]]))
+        .visit(output.visitor());
+
+      assert.equal(reads.callCount, 0);
+      assert.ok(output.build().stringTable.strings.includes(input));
+    });
+  }
+
+  it('maps a case alias of an explicitly approved symlinked root', async function () {
+    const file = write(
+      'releases/1/app.cjs',
+      '//# sourceMappingURL=../app.map\n',
+    );
+    write('app.map', map('original.ts'));
+    const release = fs.realpathSync.native(path.dirname(file));
+    const approved = path.join(root, 'Current');
+    const alias = path.join(root, 'current');
+    fs.symlinkSync(release, approved, 'junction');
+    if (!fs.existsSync(alias)) this.skip();
+
+    const eager = await SourceMapper.create([approved]);
+    const mapper = new ProfileSourceMapper(approved);
+    for (const dir of [approved, alias]) {
+      const script = path.join(dir, 'app.cjs');
+      assert.equal(
+        eager.mappingInfo({file: script, line: 1, column: 1}).file,
+        path.join(root, 'original.ts'),
+      );
+      const output = new PprofProfileBuilder();
+      await mapper.prepare(capture([[script, 1, 1]])).visit(output.visitor());
+      assert.ok(
+        output
+          .build()
+          .stringTable.strings.includes(path.join(root, 'original.ts')),
+      );
+    }
+  });
+
   it('maps native samples under the canonical path of a symlinked root', async () => {
     const script = write(
       'release/alloc.cjs',

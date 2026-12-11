@@ -95,6 +95,7 @@ interface MapWorkerBatch {
 }
 
 const readFile = fs.promises.readFile;
+const loaderRealpath = promisify(fs.realpath);
 
 const CONCURRENCY = 10;
 
@@ -132,15 +133,29 @@ function includeDirectory(root: string, name: string): boolean {
 }
 
 function relativeWithinRoot(root: string, file: string): string | undefined {
-  const relative = path.relative(root, file);
-  if (
-    path.isAbsolute(relative) ||
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`)
-  ) {
-    return undefined;
-  }
-  return relative;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  if (file.startsWith(prefix)) return file.slice(prefix.length);
+  return file === root ? '' : undefined;
+}
+
+async function matchesRootAlias(
+  approved: string,
+  requested: string,
+  root: string,
+): Promise<boolean> {
+  if ((await fs.promises.realpath(requested)) !== root) return false;
+  if (approved === root) return (await loaderRealpath(requested)) === requested;
+
+  // An explicitly approved root may itself be a junction or symlink.
+  const [expected, actual] = await Promise.all([
+    fs.promises.lstat(approved, {bigint: true}),
+    fs.promises.lstat(requested, {bigint: true}),
+  ]);
+  return (
+    actual.ino !== 0n &&
+    actual.dev === expected.dev &&
+    actual.ino === expected.ino
+  );
 }
 
 async function resolveMapRoot(
@@ -477,6 +492,8 @@ export class SourceMapper {
   infoMap: Map<string, MapInfoCompiled>;
   /** JS files that declared a sourceMappingURL but no map was ultimately found. */
   private declaredMissingMap = new Set<string>();
+  readonly #casePaths = new Map<string, string | string[]>();
+  readonly #caseAliases = new Map<string, string | false>();
   debug: boolean;
 
   static async create(
@@ -582,6 +599,22 @@ export class SourceMapper {
         this.declaredMissingMap.add(jsPath);
       }
     }
+
+    this.#casePaths.clear();
+    this.#caseAliases.clear();
+    for (const files of [this.infoMap.keys(), this.declaredMissingMap]) {
+      for (const file of files) {
+        const key = file.toLowerCase();
+        const paths = this.#casePaths.get(key);
+        if (paths === undefined) {
+          this.#casePaths.set(key, file);
+        } else if (typeof paths === 'string') {
+          if (paths !== file) this.#casePaths.set(key, [paths, file]);
+        } else if (!paths.includes(file)) {
+          paths.push(file);
+        }
+      }
+    }
   }
 
   private async loadMapContent(
@@ -618,7 +651,45 @@ export class SourceMapper {
    *  relative to the process's current working directory.
    */
   hasMappingInfo(inputPath: string): boolean {
-    return this.infoMap.has(path.normalize(inputPath));
+    const file = path.normalize(inputPath);
+    if (this.infoMap.has(file)) return true;
+    const alias = this.#caseAlias(file);
+    return alias !== undefined && this.infoMap.has(alias);
+  }
+
+  #caseAlias(file: string): string | undefined {
+    const cached = this.#caseAliases.get(file);
+    if (cached !== undefined) return cached || undefined;
+
+    const paths = this.#casePaths.get(file.toLowerCase());
+    if (paths === undefined || paths === file) return undefined;
+    const candidates = typeof paths === 'string' ? [paths] : paths;
+    if (candidates.includes(file)) return undefined;
+
+    let alias: string | undefined;
+    try {
+      // Case folding is only an index. The filesystem decides whether these
+      // spellings refer to the same file, including on case-sensitive volumes.
+      const realFile = fs.realpathSync.native(file);
+      alias = candidates.includes(realFile)
+        ? realFile
+        : candidates.find(
+            candidate => fs.realpathSync.native(candidate) === realFile,
+          );
+    } catch (error) {
+      if (!isNonFatalError(error)) {
+        logger.debug(
+          () => `Failed to match source map filename ${file}: ${error}`,
+        );
+      }
+      if (!isMissingFileError(error)) return undefined;
+    }
+
+    if (this.#caseAliases.size >= MAX_CACHE_ENTRIES) {
+      this.#caseAliases.delete(this.#caseAliases.keys().next().value!);
+    }
+    this.#caseAliases.set(file, alias ?? false);
+    return alias;
   }
 
   /**
@@ -641,8 +712,15 @@ export class SourceMapper {
    *   with it then the input location is returned.
    */
   mappingInfo(location: GeneratedLocation): SourceLocation {
-    const inputPath = path.normalize(location.file);
-    const entry = this.infoMap.get(inputPath);
+    let inputPath = path.normalize(location.file);
+    let entry = this.infoMap.get(inputPath);
+    if (entry === undefined) {
+      const alias = this.#caseAlias(inputPath);
+      if (alias !== undefined) {
+        inputPath = alias;
+        entry = this.infoMap.get(alias);
+      }
+    }
     if (entry === undefined) {
       if (this.debug) {
         logger.debug(
@@ -838,10 +916,11 @@ export class OnDemandSourceMapper {
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
   ): Promise<void> {
-    if (!(await this.#canReadScript(file))) return;
+    const script = await this.#scriptPath(file);
+    if (script === undefined) return;
 
     const request = {
-      file,
+      file: script,
       positions: indices.map(index => frames[index] as GeneratedLocation),
       debug: this.#debug,
     };
@@ -894,9 +973,12 @@ export class OnDemandSourceMapper {
     this.#cachedText += size;
   }
 
-  async #canReadScript(file: string): Promise<boolean> {
-    if (!SCRIPT_PATTERN.test(file) || file.startsWith('/proc/')) {
-      return false;
+  async #scriptPath(file: string): Promise<string | undefined> {
+    if (
+      file.startsWith('/proc/') ||
+      (!SCRIPT_PATTERN.test(file) && !SCRIPT_PATTERN.test(file.toLowerCase()))
+    ) {
+      return undefined;
     }
 
     try {
@@ -905,19 +987,45 @@ export class OnDemandSourceMapper {
         fs.promises.realpath,
       ));
       if (root === undefined || root.startsWith('/proc/')) {
-        return false;
+        return undefined;
       }
-      let relative = relativeWithinRoot(this.#root, file);
+      let mapRoot = this.#root;
+      let relative = relativeWithinRoot(mapRoot, file);
+      let loaderRoot: string | undefined;
       if (relative === undefined && root !== this.#root) {
+        mapRoot = root;
         relative = relativeWithinRoot(root, file);
         if (relative === undefined && process.platform === 'win32') {
           // Node's loader can keep DOS short names when it resolves junctions.
-          const loaderRoot = await (this.#loaderRoot ??= resolveMapRoot(
+          loaderRoot = await (this.#loaderRoot ??= resolveMapRoot(
             this.#root,
-            promisify(fs.realpath),
+            loaderRealpath,
           ));
           if (loaderRoot !== undefined) {
+            mapRoot = loaderRoot;
             relative = relativeWithinRoot(loaderRoot, file);
+          }
+        }
+      }
+      let script = file;
+      if (relative === undefined) {
+        const fileParts = file.split(path.sep);
+        const approvedRoots = new Set([root, this.#root, loaderRoot]);
+        for (const approved of approvedRoots) {
+          if (approved === undefined) continue;
+          const trailingSeparator = approved.endsWith(path.sep) ? path.sep : '';
+          const depth =
+            approved.split(path.sep).length - trailingSeparator.length;
+          const requested =
+            fileParts.slice(0, depth).join(path.sep) + trailingSeparator;
+          if (
+            requested.toLowerCase() === approved.toLowerCase() &&
+            (await matchesRootAlias(approved, requested, root))
+          ) {
+            relative = fileParts.slice(depth).join(path.sep);
+            mapRoot = approved;
+            script = path.join(mapRoot, relative);
+            break;
           }
         }
       }
@@ -925,15 +1033,27 @@ export class OnDemandSourceMapper {
         relative === undefined ||
         relative.split(path.sep).some(name => !includeDirectory(root, name))
       ) {
-        return false;
+        return undefined;
       }
       // Walking the source tree ignores symlink entries. A sampled path must
       // not cause a read of a script that the directory walk would skip.
       const realFile = await fs.promises.realpath(file);
-      return (
-        realFile === path.join(root, relative) &&
-        (await fs.promises.stat(file)).isFile()
-      );
+      if (!SCRIPT_PATTERN.test(realFile)) return undefined;
+      const expectedFile = path.join(root, relative);
+      if (realFile !== expectedFile) {
+        const canonical = relativeWithinRoot(root, realFile);
+        if (
+          canonical === undefined ||
+          canonical
+            .split(path.sep)
+            .some(name => !includeDirectory(root, name)) ||
+          (await loaderRealpath(expectedFile)) !== expectedFile
+        ) {
+          return undefined;
+        }
+        script = path.join(mapRoot, canonical);
+      }
+      return (await fs.promises.stat(script)).isFile() ? script : undefined;
     } catch (error) {
       if (!isNonFatalError(error)) {
         logger.debug(
@@ -941,7 +1061,7 @@ export class OnDemandSourceMapper {
         );
       }
     }
-    return false;
+    return undefined;
   }
 }
 

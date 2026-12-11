@@ -275,6 +275,38 @@ describe('SourceMapper.loadDirectory', () => {
     });
   });
 
+  it('reports missing maps through a case alias and picks up newly loaded maps', async function () {
+    write('Pending.cjs', '//# sourceMappingURL=Pending.cjs.map\n');
+    const file = path.join(tmpDir, 'pending.cjs');
+    if (!fs.existsSync(file)) this.skip();
+
+    const sm = await SourceMapper.create([tmpDir]);
+    const location = {file, line: 1, column: 1};
+    assert.deepStrictEqual(sm.mappingInfo(location), {
+      ...location,
+      missingMapFile: true,
+    });
+
+    write('Pending.cjs.map', MAP_CONTENT);
+    await sm.loadDirectory(tmpDir);
+    assert.ok(sm.hasMappingInfo(file));
+    assert.equal(sm.mappingInfo(location).file, path.join(tmpDir, 'test.ts'));
+  });
+
+  it('keeps distinct files whose names differ only in case separate', async function () {
+    write('Distinct.cjs', '//# sourceMappingURL=Distinct.cjs.map\n');
+    if (fs.existsSync(path.join(tmpDir, 'distinct.cjs'))) this.skip();
+    write('distinct.cjs', '//# sourceMappingURL=distinct.cjs.map\n');
+    write('Distinct.cjs.map', MAP_CONTENT);
+    write('distinct.cjs.map', MAP_CONTENT);
+    const file = write('DISTINCT.cjs', '');
+
+    const sm = await SourceMapper.create([tmpDir]);
+    const location = {file, line: 1, column: 1};
+    assert.equal(sm.hasMappingInfo(file), false);
+    assert.equal(sm.mappingInfo(location), location);
+  });
+
   it('loads no mapping when sourceMappingURL points to a non-existent file and there is no .map fallback', async () => {
     write('orphan.js', '//# sourceMappingURL=nonexistent.js.map\n');
     // No orphan.js.map written — nothing to fall back to.
