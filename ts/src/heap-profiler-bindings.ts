@@ -38,18 +38,6 @@ export function startSamplingHeapProfiler(
   );
 }
 
-export function restartSamplingHeapProfiler(
-  heapIntervalBytes: number,
-  heapStackDepth: number,
-  allocations: boolean,
-) {
-  profiler.heapProfiler.restartSamplingHeapProfiler(
-    heapIntervalBytes,
-    heapStackDepth,
-    allocations,
-  );
-}
-
 export function stopSamplingHeapProfiler() {
   profiler.heapProfiler.stopSamplingHeapProfiler();
 }
@@ -58,6 +46,10 @@ export function getAllocationProfile():
   | AllocationProfileNode
   | AllocationProfileNodeWithStats {
   return profiler.heapProfiler.getAllocationProfile();
+}
+
+export function usesInPlacePruner(): boolean {
+  return Boolean(profiler.heapProfiler.usesInPlacePruner());
 }
 
 export type NearHeapLimitCallback = (profile: AllocationProfileNode) => void;
