@@ -19,7 +19,6 @@ import * as fs from 'node:fs';
 import {createRequire} from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {setImmediate as nextTurn} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import workerThreads from 'node:worker_threads';
 
@@ -84,6 +83,19 @@ function map(source: string, file?: string, mappings = 'AAAA;AAAA'): string {
     mappings,
     file,
   });
+}
+
+async function buildMappedProfile(
+  mapperOrRoot: ProfileSourceMapper | string,
+  profile: CapturedProfile,
+) {
+  const mapper =
+    typeof mapperOrRoot === 'string'
+      ? new ProfileSourceMapper(mapperOrRoot)
+      : mapperOrRoot;
+  const builder = new PprofProfileBuilder();
+  await mapper.prepare(profile).visit(builder.visitor());
+  return builder.build();
 }
 
 describe('ProfileSourceMapper', () => {
@@ -161,17 +173,15 @@ describe('ProfileSourceMapper', () => {
     assert.ok(!strings.includes('after capture'));
     assert.equal(directoryReads.callCount, 0);
     assert.equal(scriptReads.callCount, 1);
-    const repeat = new PprofProfileBuilder();
-    await mapper
-      .prepare(
-        capture([
-          [file, 1, 1],
-          [file, 3, 1],
-        ]),
-      )
-      .visit(repeat.visitor());
+    const repeat = await buildMappedProfile(
+      mapper,
+      capture([
+        [file, 1, 1],
+        [file, 3, 1],
+      ]),
+    );
     assert.ok(
-      repeat.build().stringTable.strings.includes(path.join(root, 'bundle.ts')),
+      repeat.stringTable.strings.includes(path.join(root, 'bundle.ts')),
     );
     assert.equal(scriptReads.callCount, 1);
     await assert.rejects(
@@ -184,11 +194,8 @@ describe('ProfileSourceMapper', () => {
     const file = write('unmapped.cjs', '');
     write('maps/alternate.cjs.map', map('source.ts', '../unmapped.cjs'));
     const directoryReads = sinon.spy(fs.promises, 'opendir');
-    const output = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[file, 1, 1]]))
-      .visit(output.visitor());
-    assert.ok(output.build().stringTable.strings.includes(file));
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
+    assert.ok(output.stringTable.strings.includes(file));
     assert.equal(directoryReads.callCount, 0);
     const eager = await SourceMapper.create([root]);
     assert.equal(
@@ -201,17 +208,38 @@ describe('ProfileSourceMapper', () => {
     const file = write('app.js', '');
     const other = write('other.js', '');
     write('app.js.map', map('original.ts', 'other.js'));
-    const output = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[file, 1, 1]]))
-      .visit(output.visitor());
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
     const expected = path.join(root, 'original.ts');
-    assert.ok(output.build().stringTable.strings.includes(expected));
+    assert.ok(output.stringTable.strings.includes(expected));
     const eager = await SourceMapper.create([root]);
     assert.equal(
       eager.mappingInfo({file: other, line: 1, column: 1}).file,
       expected,
     );
+  });
+
+  it('skips a symlink to an adjacent sidecar', async function () {
+    const file = write('app.js', '');
+    const target = write('original.map', map('original.ts'));
+    try {
+      fs.symlinkSync(target, file + '.map', 'file');
+    } catch (error) {
+      if (
+        process.platform === 'win32' &&
+        error instanceof Error &&
+        'code' in error &&
+        error.code === 'EPERM'
+      ) {
+        this.skip();
+      }
+      throw error;
+    }
+
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
+    assert.ok(
+      !output.stringTable.strings.includes(path.join(root, 'original.ts')),
+    );
+    assert.ok(output.stringTable.strings.includes(file));
   });
 
   it('caches a script without a map until the next mapper', async () => {
@@ -220,23 +248,16 @@ describe('ProfileSourceMapper', () => {
     const scriptReads = sinon
       .spy(fs.promises, 'open')
       .withArgs(sinon.match(/\.[cm]?js$/));
-    const before = new PprofProfileBuilder();
-    await mapper.prepare(capture([[file, 1, 1]])).visit(before.visitor());
-    assert.ok(before.build().stringTable.strings.includes(file));
+    const before = await buildMappedProfile(mapper, capture([[file, 1, 1]]));
+    assert.ok(before.stringTable.strings.includes(file));
 
     write('late.cjs.map', map('late.ts'));
-    const warm = new PprofProfileBuilder();
-    await mapper.prepare(capture([[file, 2, 1]])).visit(warm.visitor());
-    assert.ok(warm.build().stringTable.strings.includes(file));
+    const warm = await buildMappedProfile(mapper, capture([[file, 2, 1]]));
+    assert.ok(warm.stringTable.strings.includes(file));
     assert.equal(scriptReads.callCount, 1);
 
-    const after = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[file, 2, 1]]))
-      .visit(after.visitor());
-    assert.ok(
-      after.build().stringTable.strings.includes(path.join(root, 'late.ts')),
-    );
+    const after = await buildMappedProfile(root, capture([[file, 2, 1]]));
+    assert.ok(after.stringTable.strings.includes(path.join(root, 'late.ts')));
     assert.equal(scriptReads.callCount, 2);
   });
 
@@ -273,10 +294,12 @@ describe('ProfileSourceMapper', () => {
     const mapper = new ProfileSourceMapper(root);
 
     for (const expected of ['fallback.ts', 'original.ts', 'original.ts']) {
-      const builder = new PprofProfileBuilder();
-      await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
+      const mappedProfile = await buildMappedProfile(
+        mapper,
+        capture([[file, 1, 1]]),
+      );
       assert.ok(
-        builder.build().stringTable.strings.includes(path.join(root, expected)),
+        mappedProfile.stringTable.strings.includes(path.join(root, expected)),
       );
     }
     assert.equal(open.withArgs(annotated).callCount, 2);
@@ -329,15 +352,12 @@ describe('ProfileSourceMapper', () => {
     try {
       const retained = allocate();
       const mapper = new ProfileSourceMapper(root);
-      const output = new PprofProfileBuilder();
-      await mapper.prepare(heap.capture()).visit(output.visitor());
+      const output = await buildMappedProfile(mapper, heap.capture());
       assert.equal(retained.length, 10000);
       assert.ok(
-        output
-          .build()
-          .stringTable.strings.includes(
-            path.join(root, 'path with spaces/alloc.ts'),
-          ),
+        output.stringTable.strings.includes(
+          path.join(root, 'path with spaces/alloc.ts'),
+        ),
       );
     } finally {
       heap.stop();
@@ -403,13 +423,10 @@ describe('ProfileSourceMapper', () => {
     write('app.CJS.map', map('original.ts'));
 
     const reads = sinon.spy(fs.promises, 'open');
-    const output = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[file, 1, 1]]))
-      .visit(output.visitor());
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
 
     assert.equal(reads.callCount, 0);
-    assert.ok(output.build().stringTable.strings.includes(file));
+    assert.ok(output.stringTable.strings.includes(file));
   });
 
   it('keeps scripts reached through case aliases of excluded directories unmapped', async function () {
@@ -419,13 +436,10 @@ describe('ProfileSourceMapper', () => {
     if (!fs.existsSync(alias)) this.skip();
 
     const reads = sinon.spy(fs.promises, 'open');
-    const output = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[alias, 1, 1]]))
-      .visit(output.visitor());
+    const output = await buildMappedProfile(root, capture([[alias, 1, 1]]));
 
     assert.equal(reads.callCount, 0);
-    assert.ok(output.build().stringTable.strings.includes(alias));
+    assert.ok(output.stringTable.strings.includes(alias));
   });
 
   for (const kind of ['directory', 'symlink']) {
@@ -448,13 +462,13 @@ describe('ProfileSourceMapper', () => {
 
       const input = path.join(alias, 'app.cjs');
       const reads = sinon.spy(fs.promises, 'open');
-      const output = new PprofProfileBuilder();
-      await new ProfileSourceMapper(approved)
-        .prepare(capture([[input, 1, 1]]))
-        .visit(output.visitor());
+      const output = await buildMappedProfile(
+        new ProfileSourceMapper(approved),
+        capture([[input, 1, 1]]),
+      );
 
       assert.equal(reads.callCount, 0);
-      assert.ok(output.build().stringTable.strings.includes(input));
+      assert.ok(output.stringTable.strings.includes(input));
     });
   }
 
@@ -478,12 +492,12 @@ describe('ProfileSourceMapper', () => {
         eager.mappingInfo({file: script, line: 1, column: 1}).file,
         path.join(root, 'original.ts'),
       );
-      const output = new PprofProfileBuilder();
-      await mapper.prepare(capture([[script, 1, 1]])).visit(output.visitor());
+      const output = await buildMappedProfile(
+        mapper,
+        capture([[script, 1, 1]]),
+      );
       assert.ok(
-        output
-          .build()
-          .stringTable.strings.includes(path.join(root, 'original.ts')),
+        output.stringTable.strings.includes(path.join(root, 'original.ts')),
       );
     }
   });
@@ -515,10 +529,9 @@ describe('ProfileSourceMapper', () => {
     heap.start(256, 64);
     try {
       const retained = allocate();
-      const output = new PprofProfileBuilder();
-      await mapper.prepare(heap.capture()).visit(output.visitor());
+      const output = await buildMappedProfile(mapper, heap.capture());
       assert.equal(retained.length, 10000);
-      const files = output.build().stringTable.strings;
+      const files = output.stringTable.strings;
       const mapped = path.join(path.dirname(generated), 'alloc.ts');
       assert.ok(
         files.includes(mapped),
@@ -557,12 +570,9 @@ describe('ProfileSourceMapper', () => {
         annotation = encodeURI(sidecar.replaceAll(path.sep, '/'));
       }
       const file = write('app.js', '//# sourceMappingURL=' + annotation + '\n');
-      const output = new PprofProfileBuilder();
-      await new ProfileSourceMapper(root)
-        .prepare(capture([[file, 1, 1]]))
-        .visit(output.visitor());
+      const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
       const expected = path.join(root, dir, 'app.ts');
-      assert.ok(output.build().stringTable.strings.includes(expected));
+      assert.ok(output.stringTable.strings.includes(expected));
       const eager = await SourceMapper.create([root]);
       assert.equal(
         eager.mappingInfo({file, line: 1, column: 1}).file,
@@ -578,20 +588,15 @@ describe('ProfileSourceMapper', () => {
     );
     write('small.map', map('original.ts'));
     const workers = sinon.spy(workerThreads, 'Worker');
-    const output = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(capture([[file, 1, 1]]))
-      .visit(output.visitor());
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
     assert.ok(
-      output
-        .build()
-        .stringTable.strings.includes(path.join(root, 'original.ts')),
+      output.stringTable.strings.includes(path.join(root, 'original.ts')),
     );
     assert.equal(workers.callCount, 0);
   });
 
   for (const kind of ['annotated', 'adjacent', 'inline'] as const) {
-    it(`resolves a large ${kind} map without holding up another turn`, async () => {
+    it(`resolves a large ${kind} map in a worker`, async () => {
       const content = JSON.stringify({
         version: 3,
         sources: ['large.ts'],
@@ -613,26 +618,15 @@ describe('ProfileSourceMapper', () => {
       const scriptReads = sinon
         .spy(fs.promises, 'open')
         .withArgs(sinon.match(/\.[cm]?js$/));
+      const mainThreadDecoders = sinon.spy(sourceMap, 'SourceMapConsumer');
       const workers = sinon.spy(workerThreads, 'Worker');
       const debug = sinon.spy(logger, 'debug');
       const mapper = new ProfileSourceMapper(root, true);
-      const builder = new PprofProfileBuilder();
-      let done = false;
-      await Promise.all([
-        mapper
-          .prepare(capture([[file, 1, 1]]))
-          .visit(builder.visitor())
-          .then(() => {
-            done = true;
-          }),
-        nextTurn().then(() => assert.equal(done, false)),
-      ]);
-
+      const profile = await buildMappedProfile(mapper, capture([[file, 1, 1]]));
       assert.ok(
-        builder
-          .build()
-          .stringTable.strings.includes(path.join(root, 'large.ts')),
+        profile.stringTable.strings.includes(path.join(root, 'large.ts')),
       );
+      assert.equal(mainThreadDecoders.callCount, 0);
       assert.equal(scriptReads.callCount, 1);
       assert.equal(workers.callCount, 1);
       const env = workers.firstCall.args[1]?.env;
@@ -715,18 +709,16 @@ describe('ProfileSourceMapper', () => {
         return worker;
       });
 
-    const builder = new PprofProfileBuilder();
-    await new ProfileSourceMapper(root)
-      .prepare(
-        capture([
-          [first, 1, 1],
-          [second, 1, 2],
-        ]),
-      )
-      .visit(builder.visitor());
+    const mappedProfile = await buildMappedProfile(
+      root,
+      capture([
+        [first, 1, 1],
+        [second, 1, 2],
+      ]),
+    );
 
     assert.equal(workers.callCount, 2);
-    const files = builder.build().stringTable.strings;
+    const files = mappedProfile.stringTable.strings;
     assert.equal(
       files.filter(file => file === first || file === second).length,
       1,
@@ -758,10 +750,12 @@ describe('ProfileSourceMapper', () => {
       [annotated, basic],
       [adjacent, {version: 3, sections: [{offset, map: basic}]}],
     ] as const) {
-      const builder = new PprofProfileBuilder();
-      await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
+      const mappedProfile = await buildMappedProfile(
+        mapper,
+        capture([[file, 1, 1]]),
+      );
       assert.ok(
-        builder.build().stringTable.strings.includes(path.join(root, 'app.ts')),
+        mappedProfile.stringTable.strings.includes(path.join(root, 'app.ts')),
       );
       assert.deepEqual(createConsumer.lastCall.args[0], expected);
     }
@@ -819,34 +813,32 @@ describe('ProfileSourceMapper', () => {
         [1, invalidLine],
         [invalidLine, 1],
       ]) {
-        const builder = new PprofProfileBuilder();
-        await mapper
-          .prepare(capture(lines.map(line => [file, line, 1])))
-          .visit(builder.visitor());
-        const strings = builder.build().stringTable.strings;
+        const mappedProfile = await buildMappedProfile(
+          mapper,
+          capture(lines.map(line => [file, line, 1])),
+        );
+        const strings = mappedProfile.stringTable.strings;
         assert.ok(strings.includes(file));
         assert.ok(!strings.includes(path.join(root, 'partial.ts')));
       }
 
       write('bundle.js.map', map('fallback.ts', undefined, 'AAAA;AAAA;AAAA'));
-      const fallback = new PprofProfileBuilder();
-      await mapper
-        .prepare(
-          capture([
-            [file, 1, 1],
-            [file, invalidLine, 1],
-          ]),
-        )
-        .visit(fallback.visitor());
+      const fallback = await buildMappedProfile(
+        mapper,
+        capture([
+          [file, 1, 1],
+          [file, invalidLine, 1],
+        ]),
+      );
       assert.ok(
-        fallback
-          .build()
-          .stringTable.strings.includes(path.join(root, 'fallback.ts')),
+        fallback.stringTable.strings.includes(path.join(root, 'fallback.ts')),
       );
 
-      const repeated = new PprofProfileBuilder();
-      await mapper.prepare(capture([[file, 1, 1]])).visit(repeated.visitor());
-      assert.deepEqual(repeated.build(), validSection.build());
+      const repeated = await buildMappedProfile(
+        mapper,
+        capture([[file, 1, 1]]),
+      );
+      assert.deepEqual(repeated, validSection.build());
     });
   }
 
@@ -864,10 +856,12 @@ describe('ProfileSourceMapper', () => {
     const mapper = new ProfileSourceMapper(root);
 
     for (const file of [first, second, third, first]) {
-      const builder = new PprofProfileBuilder();
-      await mapper.prepare(capture([[file, 1, 1]])).visit(builder.visitor());
+      const mappedProfile = await buildMappedProfile(
+        mapper,
+        capture([[file, 1, 1]]),
+      );
       assert.ok(
-        builder.build().stringTable.strings.includes(path.join(root, original)),
+        mappedProfile.stringTable.strings.includes(path.join(root, original)),
       );
     }
     assert.equal(scriptReads.callCount, 4);
