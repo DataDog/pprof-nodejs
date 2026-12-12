@@ -401,12 +401,6 @@ function generatedPaths(
   return declared === adjacent ? [adjacent] : [declared, adjacent];
 }
 
-async function createConsumer(
-  map: RawMap | string,
-): Promise<sourceMap.SourceMapConsumer> {
-  return new sourceMap.SourceMapConsumer(map);
-}
-
 /**
  * @param {!Map} infoMap The map that maps input source files to
  *  SourceMapConsumer objects that are used to calculate mapping information
@@ -468,7 +462,7 @@ async function processSourceMap(
 
   let consumer: sourceMap.SourceMapConsumer;
   try {
-    consumer = await createConsumer(map);
+    consumer = await new sourceMap.SourceMapConsumer(map);
   } catch (e) {
     throw error(
       'An error occurred while reading the ' +
@@ -624,7 +618,7 @@ export class SourceMapper {
   ): Promise<void> {
     try {
       const parsedMap = JSON.parse(mapContent) as sourceMap.RawSourceMap;
-      const consumer = await createConsumer(parsedMap);
+      const consumer = await new sourceMap.SourceMapConsumer(parsedMap);
       this.infoMap.set(jsPath, {
         mapFileDir: mapDir,
         mapConsumer: consumer as unknown as sourceMap.RawSourceMap,
@@ -664,25 +658,28 @@ export class SourceMapper {
     const paths = this.#casePaths.get(file.toLowerCase());
     if (paths === undefined || paths === file) return undefined;
     const candidates = typeof paths === 'string' ? [paths] : paths;
-    if (candidates.includes(file)) return undefined;
 
     let alias: string | undefined;
     try {
       // Case folding is only an index. The filesystem decides whether these
       // spellings refer to the same file, including on case-sensitive volumes.
       const realFile = fs.realpathSync.native(file);
-      alias = candidates.includes(realFile)
-        ? realFile
-        : candidates.find(
-            candidate => fs.realpathSync.native(candidate) === realFile,
-          );
+      alias = candidates.includes(realFile) ? realFile : undefined;
+      if (alias === undefined || !this.infoMap.has(alias)) {
+        // The index lists loaded maps before missing annotations.
+        alias = candidates.find(
+          candidate =>
+            candidate === realFile ||
+            fs.realpathSync.native(candidate) === realFile,
+        );
+      }
     } catch (error) {
       if (!isNonFatalError(error)) {
         logger.debug(
           () => `Failed to match source map filename ${file}: ${error}`,
         );
       }
-      if (!isMissingFileError(error)) return undefined;
+      if (!isMissingFileError(error)) return alias;
     }
 
     if (this.#caseAliases.size >= MAX_CACHE_ENTRIES) {
@@ -809,6 +806,11 @@ const MISSING_MAP: SourceLocation = {missingMapFile: true};
 let activeResolutions = 0;
 let mapWorkerBatch: MapWorkerBatch | undefined;
 
+interface RootLookups {
+  real?: Promise<string | undefined>;
+  loader?: Promise<string | undefined>;
+}
+
 /** Resolves positions for a single run without keeping decoded maps. */
 export class OnDemandSourceMapper {
   readonly #root: string;
@@ -817,8 +819,7 @@ export class OnDemandSourceMapper {
   readonly #cache = new Map<string, {location: SourceLocation; size: number}>();
   readonly #pending = new Map<string, Promise<void>>();
   #cachedText = 0;
-  #realRoot?: Promise<string | undefined>;
-  #loaderRoot?: Promise<string | undefined>;
+  #rootLookups: RootLookups = {};
 
   constructor(searchDir: string, debug: boolean) {
     this.#root = path.resolve(searchDir);
@@ -858,10 +859,11 @@ export class OnDemandSourceMapper {
       indices.push(index);
     }
 
+    const roots = this.#rootLookups;
     activeResolutions++;
     try {
       await forEachConcurrent(byFile.entries(), ([file, indices]) =>
-        this.#resolveGroup(file, frames, indices, keys, resolved),
+        this.#resolveGroup(file, frames, indices, keys, resolved, roots),
       );
     } finally {
       // The WASM heap remains allocated until the worker exits.
@@ -878,6 +880,7 @@ export class OnDemandSourceMapper {
     indices: number[],
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
+    roots: RootLookups,
   ): Promise<void> {
     for (;;) {
       const absent = this.#cache.get(file);
@@ -900,7 +903,14 @@ export class OnDemandSourceMapper {
       await pending;
     }
 
-    const pending = this.#readGroup(file, frames, indices, keys, resolved);
+    const pending = this.#readGroup(
+      file,
+      frames,
+      indices,
+      keys,
+      resolved,
+      roots,
+    );
     this.#pending.set(file, pending);
     try {
       await pending;
@@ -915,8 +925,9 @@ export class OnDemandSourceMapper {
     indices: number[],
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
+    roots: RootLookups,
   ): Promise<void> {
-    const script = await this.#scriptPath(file);
+    const script = await this.#scriptPath(file, roots);
     if (script === undefined) return;
 
     const request = {
@@ -973,7 +984,17 @@ export class OnDemandSourceMapper {
     this.#cachedText += size;
   }
 
-  async #scriptPath(file: string): Promise<string | undefined> {
+  #forgetFailedRoot(roots: RootLookups, key: keyof RootLookups): void {
+    if (this.#rootLookups === roots) {
+      // Captures already using this lookup share its result.
+      this.#rootLookups = {...roots, [key]: undefined};
+    }
+  }
+
+  async #scriptPath(
+    file: string,
+    roots: RootLookups,
+  ): Promise<string | undefined> {
     if (
       file.startsWith('/proc/') ||
       (!SCRIPT_PATTERN.test(file) && !SCRIPT_PATTERN.test(file.toLowerCase()))
@@ -982,11 +1003,14 @@ export class OnDemandSourceMapper {
     }
 
     try {
-      const root = await (this.#realRoot ??= resolveMapRoot(
+      const root = await (roots.real ??= resolveMapRoot(
         this.#root,
         fs.promises.realpath,
       ));
       if (root === undefined || root.startsWith('/proc/')) {
+        if (root === undefined) {
+          this.#forgetFailedRoot(roots, 'real');
+        }
         return undefined;
       }
       let mapRoot = this.#root;
@@ -997,13 +1021,15 @@ export class OnDemandSourceMapper {
         relative = relativeWithinRoot(root, file);
         if (relative === undefined && process.platform === 'win32') {
           // Node's loader can keep DOS short names when it resolves junctions.
-          loaderRoot = await (this.#loaderRoot ??= resolveMapRoot(
+          loaderRoot = await (roots.loader ??= resolveMapRoot(
             this.#root,
             loaderRealpath,
           ));
           if (loaderRoot !== undefined) {
             mapRoot = loaderRoot;
             relative = relativeWithinRoot(loaderRoot, file);
+          } else {
+            this.#forgetFailedRoot(roots, 'loader');
           }
         }
       }
@@ -1138,7 +1164,7 @@ async function mapPositions(
   debug: boolean,
 ): Promise<SourceLocation[]> {
   discardSourcesContent(map);
-  const consumer = await createConsumer(map);
+  const consumer = await new sourceMap.SourceMapConsumer(map);
   try {
     return positions.map(position =>
       mapLocation(consumer, mapDir, position, debug),

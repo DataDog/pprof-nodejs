@@ -305,6 +305,38 @@ describe('ProfileSourceMapper', () => {
     assert.equal(open.withArgs(annotated).callCount, 2);
   });
 
+  it('retries an unavailable root on the next capture', async () => {
+    const positions: [string, number, number][] = [];
+    for (let index = 0; index < 12; index++) {
+      const name = `script-${index}.js`;
+      const file = write(name, '');
+      write(name + '.map', map('original.ts'));
+      positions.push([file, 1, index + 1]);
+    }
+    const realpath = sinon.stub(fs.promises, 'realpath').callThrough();
+    const rootReads = realpath.withArgs(root);
+    rootReads
+      .onFirstCall()
+      .rejects(
+        Object.assign(new Error('Temporary access failure'), {code: 'EACCES'}),
+      );
+    const mapper = new ProfileSourceMapper(root);
+    const original = path.join(root, 'original.ts');
+
+    const captured = await Promise.all([
+      buildMappedProfile(mapper, capture(positions.slice(0, 11))),
+      buildMappedProfile(mapper, capture(positions.slice(11))),
+    ]);
+    assert.equal(rootReads.callCount, 1);
+    for (const profile of captured) {
+      assert.ok(!profile.stringTable.strings.includes(original));
+    }
+
+    const recovered = await buildMappedProfile(mapper, capture(positions));
+    assert.ok(recovered.stringTable.strings.includes(original));
+    assert.equal(rootReads.callCount, 2);
+  });
+
   it('shares a cold lookup between overlapping captures', async () => {
     const file = write('bundle.js', '//# sourceMappingURL=bundle.js.map\n');
     write('bundle.js.map', map('bundle.ts'));
