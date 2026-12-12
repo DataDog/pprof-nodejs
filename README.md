@@ -117,6 +117,41 @@ mode disabled and call `callback(heap.v8Profile() as AllocationProfileNode)`.
 The replacement methods copy profile data from V8. Collecting a large profile
 can use more memory.
 
+### Resolve source maps on demand
+
+Reuse one `ProfileSourceMapper` for the application directory during a
+profiling run. It reads source maps for scripts in sampled stacks inside that
+directory and skips `node_modules`, `.git`, and symlink entries. It tries the
+script's `sourceMappingURL` first, then a sidecar named for the script (for
+example, `app.js.map`). Use `SourceMapper.loadDirectory()` for discovery by a
+map's `file` field.
+
+```javascript
+const {ProfileSourceMapper, PprofProfileBuilder, time, encode} = require('@datadog/pprof');
+
+const mapper = new ProfileSourceMapper(process.cwd());
+time.start();
+
+// Call after each sampling interval.
+async function collectWallProfile() {
+  const capture = mapper.prepare(time.stopAndCapture(true));
+  const builder = new PprofProfileBuilder();
+  await capture.visit(builder.visitor());
+  return encode(builder.build());
+}
+```
+
+Use `heap.capture()` in the same way after starting heap profiling. Call
+`prepare()` with generated frames, before any eager source mapping.
+`prepare()` records labels and metadata synchronously. The returned capture
+can be visited once. If a map cannot be used, the profile keeps the generated
+locations.
+The mapper caches resolved locations and missing maps within a shared limit.
+Create a new mapper when the application's source maps change.
+The mapper reads files asynchronously and discards embedded source text after
+parsing. One worker decodes large maps in sequence and exits when the active
+captures finish resolving their maps.
+
 [build-image]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml/badge.svg?branch=main
 [build-url]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml
 [npm-image]: https://badge.fury.io/js/@datadog%2Fpprof.svg

@@ -26,8 +26,10 @@
  * {@link ProfileVisitor}s on top of it.
  */
 
+import {fileURLToPath} from 'node:url';
+
 import {
-  GeneratedLocation,
+  isGeneratedLocation,
   SourceLocation,
   SourceMapper,
 } from './sourcemapper/sourcemapper';
@@ -47,7 +49,7 @@ export const NON_JS_THREADS_FUNCTION_NAME = 'Non JS threads activity';
 export const GARBAGE_COLLECTION_FUNCTION_NAME = 'Garbage Collection';
 
 /**
- * A resolved stack frame: `file://` prefix stripped and source map applied.
+ * A resolved stack frame with file URLs converted to filesystem paths.
  */
 export interface Frame {
   /**
@@ -211,14 +213,12 @@ interface Entry<T extends ProfileNode> {
   parentStack: number;
 }
 
-function isGeneratedLocation(
-  location: SourceLocation,
-): location is GeneratedLocation {
-  return (
-    location.column !== undefined &&
-    location.line !== undefined &&
-    location.line > 0
-  );
+export function mappedFrameKey(
+  scriptId: number | undefined,
+  loc: SourceLocation,
+  file: string,
+): string {
+  return `${scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`;
 }
 
 /**
@@ -287,6 +287,7 @@ function visitTree<T extends ProfileNode>(
   // resolve to the same frame share it.
   const frameIndexByPosition = new Map<string, number>();
   const frameIndexByIdentity = new Map<string, number>();
+  let filePaths: Map<string, string> | undefined;
   const frameIds: number[] = [];
   let hasMissingMapFiles = false;
 
@@ -318,10 +319,7 @@ function visitTree<T extends ProfileNode>(
     const entry = entries.pop()!;
     const node = entry.node;
 
-    // mjs files have a `file://` prefix in the scriptName -> remove it
-    const scriptName = node.scriptName.startsWith('file://')
-      ? node.scriptName.slice(7)
-      : node.scriptName;
+    const scriptName = getScriptPath(node.scriptName);
 
     if (ignoreSamplesPath && scriptName.indexOf(ignoreSamplesPath) > -1) {
       continue;
@@ -340,6 +338,21 @@ function visitTree<T extends ProfileNode>(
   const result = {hasMissingMapFiles};
   visitor.end?.(result);
   return result;
+
+  function getScriptPath(scriptName: string): string {
+    if (!scriptName.startsWith('file://')) return scriptName;
+    const cached = filePaths?.get(scriptName);
+    if (cached !== undefined) return cached;
+
+    let file = scriptName;
+    try {
+      file = fileURLToPath(scriptName);
+    } catch {
+      // V8 also accepts arbitrary script names from sourceURL.
+    }
+    (filePaths ??= new Map()).set(scriptName, file);
+    return file;
+  }
 
   function internStack(parent: number, frame: number): number {
     let children: Map<number, number> | undefined;
@@ -417,7 +430,7 @@ function visitTree<T extends ProfileNode>(
     // resolved file is part of that: after source mapping, one script can map
     // to several original files. The file's length makes the key unambiguous.
     const keyStr = mapped
-      ? `${node.scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`
+      ? mappedFrameKey(node.scriptId, loc, file)
       : undefined;
     let index =
       keyStr === undefined ? undefined : frameIndexByIdentity.get(keyStr);
