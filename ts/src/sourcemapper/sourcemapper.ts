@@ -48,6 +48,7 @@ function createLimiter(concurrency: number) {
   };
 }
 const MAP_EXT = '.map';
+const MAX_CACHE_ENTRIES = 8_192;
 
 // Per TC39 ECMA-426 §11.1.2.1 JavaScriptExtractSourceMapURL (without parsing):
 // https://tc39.es/ecma426/#sec-linking-inline
@@ -291,6 +292,8 @@ export class SourceMapper {
   infoMap: Map<string, MapInfoCompiled>;
   /** JS files that declared a sourceMappingURL but no map was ultimately found. */
   private declaredMissingMap = new Set<string>();
+  readonly #casePaths = new Map<string, string | string[]>();
+  readonly #caseAliases = new Map<string, string | false>();
   debug: boolean;
 
   static async create(
@@ -424,6 +427,22 @@ export class SourceMapper {
         this.declaredMissingMap.add(jsPath);
       }
     }
+
+    this.#casePaths.clear();
+    this.#caseAliases.clear();
+    for (const files of [this.infoMap.keys(), this.declaredMissingMap]) {
+      for (const file of files) {
+        const key = file.toLowerCase();
+        const paths = this.#casePaths.get(key);
+        if (paths === undefined) {
+          this.#casePaths.set(key, file);
+        } else if (typeof paths === 'string') {
+          if (paths !== file) this.#casePaths.set(key, [paths, file]);
+        } else if (!paths.includes(file)) {
+          paths.push(file);
+        }
+      }
+    }
   }
 
   private async loadMapContent(
@@ -459,7 +478,48 @@ export class SourceMapper {
    *  relative to the process's current working directory.
    */
   hasMappingInfo(inputPath: string): boolean {
-    return this.infoMap.has(path.normalize(inputPath));
+    const file = path.normalize(inputPath);
+    if (this.infoMap.has(file)) return true;
+    const alias = this.#caseAlias(file);
+    return alias !== undefined && this.infoMap.has(alias);
+  }
+
+  #caseAlias(file: string): string | undefined {
+    const cached = this.#caseAliases.get(file);
+    if (cached !== undefined) return cached || undefined;
+
+    const paths = this.#casePaths.get(file.toLowerCase());
+    if (paths === undefined || paths === file) return undefined;
+    const candidates = typeof paths === 'string' ? [paths] : paths;
+
+    let alias: string | undefined;
+    try {
+      // Case folding is only an index. The filesystem decides whether these
+      // spellings refer to the same file, including on case-sensitive volumes.
+      const realFile = fs.realpathSync.native(file);
+      alias = candidates.includes(realFile) ? realFile : undefined;
+      if (alias === undefined || !this.infoMap.has(alias)) {
+        // The index lists loaded maps before missing annotations.
+        alias = candidates.find(
+          candidate =>
+            candidate === realFile ||
+            fs.realpathSync.native(candidate) === realFile,
+        );
+      }
+    } catch (error) {
+      if (!isNonFatalError(error)) {
+        logger.debug(
+          () => `Failed to match source map filename ${file}: ${error}`,
+        );
+      }
+      if (!isMissingFileError(error)) return alias;
+    }
+
+    if (this.#caseAliases.size >= MAX_CACHE_ENTRIES) {
+      this.#caseAliases.delete(this.#caseAliases.keys().next().value!);
+    }
+    this.#caseAliases.set(file, alias ?? false);
+    return alias;
   }
 
   /**
@@ -482,8 +542,15 @@ export class SourceMapper {
    *   with it then the input location is returned.
    */
   mappingInfo(location: GeneratedLocation): SourceLocation {
-    const inputPath = path.normalize(location.file);
-    const entry = this.infoMap.get(inputPath);
+    let inputPath = path.normalize(location.file);
+    let entry = this.infoMap.get(inputPath);
+    if (entry === undefined) {
+      const alias = this.#caseAlias(inputPath);
+      if (alias !== undefined) {
+        inputPath = alias;
+        entry = this.infoMap.get(alias);
+      }
+    }
     if (entry === undefined) {
       if (this.debug) {
         logger.debug(
@@ -542,6 +609,13 @@ export class SourceMapper {
 
 function isErrnoException(e: unknown): e is NodeJS.ErrnoException {
   return e instanceof Error && 'code' in e;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    isErrnoException(error) &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+  );
 }
 
 function isNonFatalError(error: unknown) {
