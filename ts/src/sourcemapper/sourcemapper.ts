@@ -666,12 +666,21 @@ export class SourceMapper {
       const realFile = fs.realpathSync.native(file);
       alias = candidates.includes(realFile) ? realFile : undefined;
       if (alias === undefined || !this.infoMap.has(alias)) {
-        // The index lists loaded maps before missing annotations.
-        alias = candidates.find(
-          candidate =>
-            candidate === realFile ||
-            fs.realpathSync.native(candidate) === realFile,
-        );
+        const matches = (candidate: string) =>
+          candidate === realFile ||
+          fs.realpathSync.native(candidate) === realFile;
+        let canonical: string | undefined;
+        if (typeof paths !== 'string') {
+          // Native realpath can expand a junction or a DOS short directory name.
+          const filename = path.basename(realFile);
+          canonical = paths.find(
+            candidate =>
+              path.basename(candidate) === filename &&
+              this.infoMap.has(candidate) &&
+              matches(candidate),
+          );
+        }
+        alias = canonical ?? candidates.find(matches);
       }
     } catch (error) {
       if (!isNonFatalError(error)) {
