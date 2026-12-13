@@ -23,11 +23,11 @@
 #include "translate-heap-profile.hh"
 
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <node.h>
@@ -71,78 +71,173 @@ static void dumpAllocationProfile(FILE* file, Node* node) {
   dumpAllocationProfile(file, node, stack);
 }
 
-static void WriteJsonString(FILE* file, const std::string& str) {
-  (void)fputc('"', file);
-  for (unsigned char c : str) {
+namespace {
+class UvFileWriter {
+ public:
+  UvFileWriter(uv_loop_t* loop, uv_file fd) : loop_(loop), fd_(fd) {}
+
+  void Write(const char* data, size_t len) {
+    if (failed_ || len == 0) {
+      return;
+    }
+    if (len > sizeof(buf_) - pos_) {
+      Flush();
+      if (failed_) {
+        return;
+      }
+      if (len >= sizeof(buf_)) {
+        WriteAll(data, len);
+        return;
+      }
+    }
+    std::memcpy(buf_ + pos_, data, len);
+    pos_ += len;
+  }
+
+  void Write(std::string_view sv) { Write(sv.data(), sv.size()); }
+
+  void WriteChar(char c) { Write(&c, 1); }
+
+  bool Flush() {
+    if (failed_) {
+      return false;
+    }
+    if (pos_ > 0) {
+      WriteAll(buf_, pos_);
+      pos_ = 0;
+    }
+    return !failed_;
+  }
+
+ private:
+  void WriteAll(const char* data, size_t len) {
+    size_t offset = 0;
+    while (offset < len) {
+      uv_buf_t uv_buf = uv_buf_init(
+          const_cast<char*>(data + offset),
+          static_cast<unsigned int>(std::min<size_t>(
+              len - offset, std::numeric_limits<unsigned int>::max())));
+      uv_fs_t req{};
+      int r = uv_fs_write(loop_, &req, fd_, &uv_buf, 1, -1, nullptr);
+      uv_fs_req_cleanup(&req);
+      if (r <= 0) {
+        (void)fprintf(stderr,
+                      "Failed to write temp file: %s\n",
+                      r < 0 ? uv_strerror(r) : "short write");
+        failed_ = true;
+        return;
+      }
+      offset += static_cast<size_t>(r);
+    }
+  }
+
+  uv_loop_t* loop_;
+  uv_file fd_;
+  size_t pos_ = 0;
+  bool failed_ = false;
+  char buf_[32 * 1024];
+};
+}  // namespace
+
+static void WriteJsonString(UvFileWriter& writer, const std::string& str) {
+  writer.WriteChar('"');
+  size_t run_start = 0;
+  for (size_t i = 0; i < str.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(str[i]);
+    const char* esc = nullptr;
+    char unicode_buf[7];
     switch (c) {
       case '"':
-        (void)fputs("\\\"", file);
+        esc = "\\\"";
         break;
       case '\\':
-        (void)fputs("\\\\", file);
+        esc = "\\\\";
         break;
       case '\b':
-        (void)fputs("\\b", file);
+        esc = "\\b";
         break;
       case '\f':
-        (void)fputs("\\f", file);
+        esc = "\\f";
         break;
       case '\n':
-        (void)fputs("\\n", file);
+        esc = "\\n";
         break;
       case '\r':
-        (void)fputs("\\r", file);
+        esc = "\\r";
         break;
       case '\t':
-        (void)fputs("\\t", file);
+        esc = "\\t";
         break;
       default:
         if (c < 0x20) {
-          (void)fprintf(file, "\\u%04x", c);
-        } else {
-          (void)fputc(c, file);
+          (void)snprintf(unicode_buf, sizeof(unicode_buf), "\\u%04x", c);
+          esc = unicode_buf;
         }
         break;
     }
+    if (esc) {
+      if (i > run_start) {
+        writer.Write(str.data() + run_start, i - run_start);
+      }
+      writer.Write(esc, std::strlen(esc));
+      run_start = i + 1;
+    }
   }
-  (void)fputc('"', file);
+  if (str.size() > run_start) {
+    writer.Write(str.data() + run_start, str.size() - run_start);
+  }
+  writer.WriteChar('"');
 }
 
-static void dumpAllocationProfileAsJSON(FILE* file, Node* node) {
-  (void)fputs(R"({"name":)", file);
-  WriteJsonString(file, node->name);
-  (void)fputs(R"(,"scriptName":)", file);
-  WriteJsonString(file, node->script_name);
-  (void)fprintf(
-      file,
+static void dumpAllocationProfileAsJSON(UvFileWriter& writer, Node* node) {
+  writer.Write(R"({"name":)");
+  WriteJsonString(writer, node->name);
+  writer.Write(R"(,"scriptName":)");
+  WriteJsonString(writer, node->script_name);
+  char header_buf[128];
+  int header_len = snprintf(
+      header_buf,
+      sizeof(header_buf),
       R"(,"scriptId":%d,"lineNumber":%d,"columnNumber":%d,"children":[)",
       node->script_id,
       node->line_number,
       node->column_number);
+  if (header_len > 0) {
+    writer.Write(header_buf,
+                 std::min<size_t>(static_cast<size_t>(header_len),
+                                  sizeof(header_buf) - 1));
+  }
 
   bool first = true;
   for (auto& child : node->children) {
     if (!first) {
-      (void)fputs(",", file);
+      writer.WriteChar(',');
     } else {
       first = false;
     }
-    dumpAllocationProfileAsJSON(file, child.get());
+    dumpAllocationProfileAsJSON(writer, child.get());
   }
-  (void)fprintf(file, R"(],"allocations":[)");
+  writer.Write(R"(],"allocations":[)");
   first = true;
   for (const auto& allocation : node->allocations) {
     if (allocation.count == 0) {
       continue;
     }
-    (void)fprintf(file,
-                  R"(%s{"sizeBytes":%zu,"count":%u})",
-                  first ? "" : ",",
-                  allocation.size,
-                  allocation.count);
+    char alloc_buf[96];
+    int alloc_len = snprintf(alloc_buf,
+                             sizeof(alloc_buf),
+                             R"(%s{"sizeBytes":%zu,"count":%u})",
+                             first ? "" : ",",
+                             allocation.size,
+                             allocation.count);
+    if (alloc_len > 0) {
+      writer.Write(alloc_buf,
+                   std::min<size_t>(static_cast<size_t>(alloc_len),
+                                    sizeof(alloc_buf) - 1));
+    }
     first = false;
   }
-  (void)fputs("]}", file);
+  writer.Write("]}");
 }
 
 static void OnExit(uv_process_t* req, int64_t, int) {
@@ -172,7 +267,7 @@ static void CloseLoop(uv_loop_t& loop) {
   }
 }
 
-static int CreateTempFile(uv_loop_t& loop, std::string& filepath) {
+static uv_file CreateTempFile(uv_loop_t& loop, std::string& filepath) {
   char buf[PATH_MAX];
   size_t sz = sizeof(buf);
   int r;
@@ -182,45 +277,24 @@ static int CreateTempFile(uv_loop_t& loop, std::string& filepath) {
     return -1;
   }
 
-#if defined(__linux__) || defined(__APPLE__)
-  filepath = std::string{buf, sz} + "/heap_profile_XXXXXX";
-  int fd = mkstemp(&filepath[0]);
+  std::string tpl(buf, sz);
+  if (!tpl.empty() && tpl.back() != '/' && tpl.back() != '\\') {
+    tpl.push_back('/');
+  }
+  tpl += "heap_profile_XXXXXX";
+
+  uv_fs_t fs_req{};
+  uv_file fd = uv_fs_mkstemp(&loop, &fs_req, tpl.c_str(), nullptr);
   if (fd < 0) {
-    (void)fprintf(stderr,
-                  "Failed to create temp file %s : %s\n",
-                  filepath.c_str(),
-                  uv_strerror(uv_translate_sys_error(errno)));
+    (void)fprintf(stderr, "Failed to create temp file: %s\n", uv_strerror(fd));
+    uv_fs_req_cleanup(&fs_req);
     return -1;
   }
-  return fd;
-#else
-  // Use custom implementation of mkstemp() for Windows
-  // uv_fs_mkstemp() is not used because it fails unexpectedly on Windows
-  // (fail fast exception is raised when trying to write to the returned file
-  // descriptor)
-  const int max_tries = 3;
-  for (int i = 0; i < max_tries; ++i) {
-    filepath = std::string{buf, sz} + "/heap_profile_" +
-               std::to_string(
-                   std::chrono::system_clock::now().time_since_epoch().count());
-    uv_fs_t fs_req{};
-    int fd = uv_fs_open(&loop,
-                        &fs_req,
-                        filepath.c_str(),
-                        UV_FS_O_CREAT | UV_FS_O_EXCL | UV_FS_O_WRONLY,
-                        0600,
-                        nullptr);
-    uv_fs_req_cleanup(&fs_req);
-    if (fd >= 0) {
-      return fd;
-    }
-    if (fd != UV_EEXIST) {
-      fprintf(stderr, "Failed to create temp file: %s\n", uv_strerror(fd));
-      return -1;
-    }
+  if (fs_req.path) {
+    filepath = fs_req.path;
   }
-  return -1;
-#endif
+  uv_fs_req_cleanup(&fs_req);
+  return fd;
 }
 
 static void ExportProfile(HeapProfilerState& state) {
@@ -242,8 +316,8 @@ static void ExportProfile(HeapProfilerState& state) {
   };
 
   std::string filepath;
-  int fd;
-  if ((fd = CreateTempFile(loop, filepath)) < 0) {
+  uv_file fd = CreateTempFile(loop, filepath);
+  if (fd < 0) {
     return;
   }
   defer {
@@ -251,18 +325,20 @@ static void ExportProfile(HeapProfilerState& state) {
     uv_fs_unlink(&loop, &fs_req, filepath.c_str(), nullptr);
     uv_fs_req_cleanup(&fs_req);
   };
-  FILE* file = fdopen(fd, "w");
-  if (!file) {
-    (void)fprintf(stderr,
-                  "Failed to open temp file: %s\n",
-                  uv_strerror(uv_translate_sys_error(errno)));
+  bool write_ok = false;
+  {
+    UvFileWriter writer(&loop, fd);
+    dumpAllocationProfileAsJSON(writer, state.profile.get());
+    write_ok = writer.Flush();
+  }
+  {
     uv_fs_t close_req{};
     uv_fs_close(&loop, &close_req, fd, nullptr);
     uv_fs_req_cleanup(&close_req);
+  }
+  if (!write_ok) {
     return;
   }
-  dumpAllocationProfileAsJSON(file, state.profile.get());
-  (void)fclose(file);
   std::vector<char*> args;
   args.reserve(state.export_command.size() + 2);
   for (auto& arg : state.export_command) {
