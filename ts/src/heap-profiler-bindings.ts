@@ -48,10 +48,8 @@ export function getAllocationProfile():
   return profiler.heapProfiler.getAllocationProfile();
 }
 
-export function mapAllocationProfile<T>(
-  callback: (root: AllocationProfileNode) => T,
-): T {
-  return profiler.heapProfiler.mapAllocationProfile(callback);
+export function usesInPlacePruner(): boolean {
+  return Boolean(profiler.heapProfiler.usesInPlacePruner());
 }
 
 export type NearHeapLimitCallback = (

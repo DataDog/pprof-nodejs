@@ -25,8 +25,37 @@ export {
   ProfileNode,
   LabelSet,
 } from './v8-types';
+export {
+  CapturedProfile,
+  Frame,
+  NormalizedSample,
+  ProfileMetadata,
+  ProfileVisitor,
+  SampleLabel,
+  SampleLabelValue,
+  SampleType,
+  VisitResult,
+} from './profile-normalizer';
+export {
+  ColumnNumbers,
+  PprofProfileBuilder,
+  PprofSerializerOptions,
+} from './profile-serializer';
+export {
+  LinkExtractor,
+  OtelColumns,
+  OtelProfileOptions,
+  OtelProfilesBuilder,
+  OtelSerializerOptions,
+  ProfileAttribute,
+  SampleLink,
+} from './otel-serializer';
 
-export {HeapLimitExtensionSize} from './heap-profiler';
+export {
+  HeapLimitExtensionSize,
+  HeapProfileCaptureOptions,
+} from './heap-profiler';
+export {TimeProfileCaptureOptions} from './time-profiler';
 
 export {encode, encodeSync} from './profile-encoder';
 export {SourceMapper} from './sourcemapper/sourcemapper';
@@ -37,7 +66,7 @@ export const time = {
   profile: timeProfiler.profile,
   start: timeProfiler.start,
   stop: timeProfiler.stop,
-  profileV2: timeProfiler.profileV2,
+  stopAndCapture: timeProfiler.stopAndCapture,
   getContext: timeProfiler.getContext,
   setContext: timeProfiler.setContext,
   runWithContext: timeProfiler.runWithContext,
@@ -53,7 +82,7 @@ export const heap = {
   start: heapProfiler.start,
   stop: heapProfiler.stop,
   profile: heapProfiler.profile,
-  profileV2: heapProfiler.profileV2,
+  capture: heapProfiler.capture,
   convertProfile: heapProfiler.convertProfile,
   v8Profile: heapProfiler.v8Profile,
   monitorOutOfMemory: heapProfiler.monitorOutOfMemory,

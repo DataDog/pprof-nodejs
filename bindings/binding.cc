@@ -18,11 +18,9 @@
 #include <node.h>
 #include <v8.h>
 
-#include "allocation-profile-node.hh"
 #include "otel-thread-ctx.hh"
 #include "profilers/heap.hh"
 #include "profilers/wall.hh"
-#include "translate-time-profile.hh"
 
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -66,7 +64,7 @@ static NAN_METHOD(CpedMapContains) {
 static NAN_METHOD(GetNativeThreadId) {
 #ifdef __APPLE__
   uint64_t native_id;
-  (void)pthread_threadid_np(NULL, &native_id);
+  (void)pthread_threadid_np(nullptr, &native_id);
 #elif defined(__linux__)
   pid_t native_id = syscall(SYS_gettid);
 #elif defined(_MSC_VER)
@@ -84,8 +82,6 @@ NODE_MODULE_INIT(/* exports, module, context */) {
 #pragma GCC diagnostic pop
 #endif
 
-  dd::AllocationProfileNodeView::Init(exports);
-  dd::TimeProfileNodeView::Init(exports);
   dd::HeapProfiler::Init(exports);
   dd::WallProfiler::Init(exports);
   dd::OtelThreadCtx::Init(exports);

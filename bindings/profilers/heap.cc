@@ -16,53 +16,25 @@
 
 #include "heap.hh"
 
-#include "allocation-profile-node.hh"
 #include "allocation-profile.hh"
 #include "near-oom.hh"
 #include "per-isolate-data.hh"
+#include "sampling-heap-pruner.hh"
 #include "translate-heap-profile.hh"
 
 #include <memory>
-#include <mutex>
-#include <unordered_set>
 
-#include <node.h>
+#include <node_version.h>
 #include <v8-profiler.h>
 
 namespace dd {
 
-// Track which isolates have cleanup hooks registered for heap profiler
-static std::unordered_set<v8::Isolate*> g_heap_profiler_isolates;
-static std::mutex g_heap_profiler_mutex;
-
-// Cleanup hook to stop heap profiler before isolate is destroyed
-static void HeapProfilerCleanupHook(void* data) {
-  auto isolate = static_cast<v8::Isolate*>(data);
-  {
-    const std::lock_guard<std::mutex> lock(g_heap_profiler_mutex);
-    g_heap_profiler_isolates.erase(isolate);
-  }
-  // Stop the sampling heap profiler to prevent crash during V8 teardown
-  auto heap_profiler = isolate->GetHeapProfiler();
-  if (heap_profiler) {
-    heap_profiler->StopSamplingHeapProfiler();
-  }
-}
-
 NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
   auto isolate = info.GetIsolate();
 
-  // Register cleanup hook if not already registered for this isolate
-  {
-    const std::lock_guard<std::mutex> lock(g_heap_profiler_mutex);
-    if (g_heap_profiler_isolates.find(isolate) ==
-        g_heap_profiler_isolates.end()) {
-      node::AddEnvironmentCleanupHook(
-          isolate, HeapProfilerCleanupHook, isolate);
-      g_heap_profiler_isolates.insert(isolate);
-    }
-  }
-
+  bool has_args = false;
+  uint64_t sample_interval = 0;
+  int stack_depth = 0;
   bool allocations = false;
 
   if (info.Length() == 2 || info.Length() == 3) {
@@ -76,8 +48,12 @@ NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
       return Nan::ThrowTypeError("Third argument type must be boolean.");
     }
 
-    uint64_t sample_interval = info[0].As<v8::Integer>()->Value();
-    int stack_depth = info[1].As<v8::Integer>()->Value();
+    has_args = true;
+    sample_interval = info[0].As<v8::Integer>()->Value();
+    if (sample_interval == 0) {
+      return Nan::ThrowRangeError("Sample interval must be greater than 0.");
+    }
+    stack_depth = info[1].As<v8::Integer>()->Value();
     allocations = info.Length() == 3 && info[2].As<v8::Boolean>()->Value();
 #if NODE_MAJOR_VERSION < 26
     if (allocations) {
@@ -85,21 +61,7 @@ NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
           "Allocation profiling requires Node.js 26 or newer.");
     }
 #endif
-    auto flags = v8::HeapProfiler::kSamplingNoFlags;
-#if NODE_MAJOR_VERSION >= 26
-    if (allocations) {
-      flags = static_cast<v8::HeapProfiler::SamplingFlags>(
-          v8::HeapProfiler::kSamplingForceGC |
-          v8::HeapProfiler::kSamplingIncludeObjectsCollectedByMajorGC |
-          v8::HeapProfiler::kSamplingIncludeObjectsCollectedByMinorGC);
-    }
-#endif
-
-    isolate->GetHeapProfiler()->StartSamplingHeapProfiler(
-        sample_interval, stack_depth, flags);
-  } else if (info.Length() == 0) {
-    isolate->GetHeapProfiler()->StartSamplingHeapProfiler();
-  } else {
+  } else if (info.Length() != 0) {
     return Nan::ThrowTypeError(
         "StartSamplingHeapProfiler must have 0, 2, or 3 arguments.");
   }
@@ -107,15 +69,27 @@ NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
   if (!state) {
     state = std::make_shared<HeapProfilerState>(isolate);
+  } else if (state->pruner.IsActive()) {
+    // V8's StartSamplingHeapProfiler is a no-op while already running; keep
+    // the active pruner attached instead of leaking a MajorGC|MinorGC session.
+    return;
   }
-  state->allocations = allocations;
+
+  state->pruner.Reset();
+  if (!has_args) {
+    isolate->GetHeapProfiler()->StartSamplingHeapProfiler();
+  } else if (allocations) {
+    state->pruner.Start(isolate, sample_interval, stack_depth);
+  } else {
+    isolate->GetHeapProfiler()->StartSamplingHeapProfiler(
+        sample_interval, stack_depth, v8::HeapProfiler::kSamplingNoFlags);
+  }
 }
 
 // Signature:
 // stopSamplingHeapProfiler()
 NAN_METHOD(HeapProfiler::StopSamplingHeapProfiler) {
   auto isolate = info.GetIsolate();
-  isolate->GetHeapProfiler()->StopSamplingHeapProfiler();
 
   // Uninstall explicitly rather than leaving it to ~HeapProfilerState. reset()
   // only destroys the state if this is the last reference, and it need not be:
@@ -125,32 +99,31 @@ NAN_METHOD(HeapProfiler::StopSamplingHeapProfiler) {
   // the state alive, the destructor unrun, and this callback still registered
   // with V8 while the per-isolate slot is already empty. The next
   // near-heap-limit GC would then enter NearHeapLimit with no state at all.
-  // Idempotent: it clears callbackInstalled.
+  // Marking stopped prevents a stale ~HeapProfilerState from stopping a newer
+  // session started before that shared_ptr is released.
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
   if (state) {
+    state->stopped = true;
     state->UninstallNearHeapLimitCallback();
+    state->pruner.Reset();
   }
+  isolate->GetHeapProfiler()->StopSamplingHeapProfiler();
   state.reset();
-
-  // Remove cleanup hook since profiler is explicitly stopped
-  {
-    const std::lock_guard<std::mutex> lock(g_heap_profiler_mutex);
-    if (g_heap_profiler_isolates.erase(isolate) == 1) {
-      node::RemoveEnvironmentCleanupHook(
-          isolate, HeapProfilerCleanupHook, isolate);
-    }
-  }
 }
 
 // Signature:
 // getAllocationProfile(): AllocationProfileNode
 NAN_METHOD(HeapProfiler::GetAllocationProfile) {
   auto isolate = info.GetIsolate();
-  auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
+  // Deliberate by-value copy to pin HeapProfilerState for this call.
+  auto state = PerIsolateData::For(isolate)->GetHeapProfilerState();
 
   std::unique_ptr<v8::AllocationProfile> profile(
       isolate->GetHeapProfiler()->GetAllocationProfile());
   if (!profile) {
+    if (state) {
+      state->pruner.Reset();
+    }
     return Nan::ThrowError("Heap profiler is not enabled.");
   }
   // A non-null profile only proves V8's sampling heap profiler is running; it
@@ -159,53 +132,37 @@ NAN_METHOD(HeapProfiler::GetAllocationProfile) {
   // without ever going through StartSamplingHeapProfiler, in which case there
   // is no per-isolate state. Serve the profile without allocation stats rather
   // than dereferencing an empty shared_ptr.
-  const bool allocations = state && state->allocations;
+  const bool allocations = state && state->pruner.IsActive();
   v8::AllocationProfile::Node* root = profile->GetRootNode();
-  AllocationProfileNodeStatsMap allocation_stats;
-  if (allocations) {
-    allocation_stats = BuildAllocationStatsByNodeId(profile->GetSamples());
+  {
+    AllocationProfileNodeStatsMap allocation_stats;
+    if (allocations) {
+      allocation_stats = state->pruner.BuildStats(profile->GetSamples());
+    }
+
+    if (state) {
+      state->OnNewProfile();
+    }
+    info.GetReturnValue().Set(TranslateAllocationProfile(
+        root, allocations ? &allocation_stats : nullptr));
   }
 
-  if (state) {
-    state->OnNewProfile();
+  // Destroy v8::AllocationProfile (and allocation_stats above) before pruning
+  // V8's internal samples. Prune() is pure C++ and never runs JS or allocates
+  // on the V8 heap, so run it even if a pending exception was raised so a
+  // pending downgrade is never stranded.
+  profile.reset();
+  if (allocations &&
+      state == PerIsolateData::For(isolate)->GetHeapProfilerState()) {
+    state->pruner.Prune(isolate);
   }
-  info.GetReturnValue().Set(TranslateAllocationProfile(
-      root, allocations ? &allocation_stats : nullptr));
 }
 
-// mapAllocationProfile(callback): callback result
-NAN_METHOD(HeapProfiler::MapAllocationProfile) {
-  if (info.Length() < 1 || !info[0]->IsFunction()) {
-    return Nan::ThrowTypeError("mapAllocationProfile requires a callback");
-  }
+NAN_METHOD(HeapProfiler::UsesInPlacePruner) {
   auto isolate = info.GetIsolate();
-  auto callback = info[0].As<v8::Function>();
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
-  if (state && state->allocations) {
-    return Nan::ThrowError(
-        "mapAllocationProfile does not support allocation mode.");
-  }
-
-  std::unique_ptr<v8::AllocationProfile> profile(
-      isolate->GetHeapProfiler()->GetAllocationProfile());
-
-  if (!profile) {
-    return Nan::ThrowError("Heap profiler is not enabled.");
-  }
-
-  // As in GetAllocationProfile: V8's profiler may be running without us having
-  // started it, so there may be no per-isolate state to update.
-  if (state) {
-    state->OnNewProfile();
-  }
-
-  auto root = AllocationProfileNodeView::New(profile->GetRootNode());
-  v8::Local<v8::Value> argv[] = {root};
-  auto result =
-      Nan::Call(callback, isolate->GetCurrentContext()->Global(), 1, argv);
-  if (!result.IsEmpty()) {
-    info.GetReturnValue().Set(result.ToLocalChecked());
-  }
+  const bool active = state && state->pruner.IsActive();
+  info.GetReturnValue().Set(Nan::New<v8::Boolean>(active));
 }
 
 NAN_MODULE_INIT(HeapProfiler::Init) {
@@ -215,8 +172,8 @@ NAN_MODULE_INIT(HeapProfiler::Init) {
   Nan::SetMethod(
       heapProfiler, "stopSamplingHeapProfiler", StopSamplingHeapProfiler);
   Nan::SetMethod(heapProfiler, "getAllocationProfile", GetAllocationProfile);
-  Nan::SetMethod(heapProfiler, "mapAllocationProfile", MapAllocationProfile);
   Nan::SetMethod(heapProfiler, "monitorOutOfMemory", MonitorOutOfMemory);
+  Nan::SetMethod(heapProfiler, "usesInPlacePruner", UsesInPlacePruner);
   Nan::Set(target,
            Nan::New<v8::String>("heapProfiler").ToLocalChecked(),
            heapProfiler);

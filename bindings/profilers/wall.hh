@@ -112,7 +112,6 @@ class WallProfiler : public Nan::ObjectWrap {
   using ContextBuffer = std::vector<SampleContext>;
   ContextBuffer contexts_;
 
-  ~WallProfiler();
   // removeCleanupHook must be false when Dispose is called from within the
   // environment cleanup hook (CleanupHook). Node removes the hook itself after
   // invoking it and dereferences its internal hook record again afterwards, so
@@ -128,7 +127,8 @@ class WallProfiler : public Nan::ObjectWrap {
 
   ContextsByNode GetContextsByNode(v8::CpuProfile* profile,
                                    ContextBuffer& contexts,
-                                   int64_t startCpuTime);
+                                   int64_t startCpuTime,
+                                   int64_t v8ToEpochOffset);
 
   bool waitForSignal(uint64_t targetCallCount = 0);
   static void CleanupHook(void* data);
@@ -142,6 +142,7 @@ class WallProfiler : public Nan::ObjectWrap {
   inline bool useCPED() { return !cpedKey_.IsEmpty(); }
 
  public:
+  ~WallProfiler() override;
   /**
    * @param samplingPeriodMicros sampling interval, in microseconds
    * @param durationMicros the duration of sampling, in microseconds. This
@@ -176,12 +177,7 @@ class WallProfiler : public Nan::ObjectWrap {
 
   Result StartImpl();
   Result StartInternal();
-  template <typename ProfileBuilder>
-  Result StopCore(bool restart, ProfileBuilder&& buildProfile);
   Result StopImpl(bool restart, v8::Local<v8::Value>& profile);
-  Result StopAndCollectImpl(bool restart,
-                            v8::Local<v8::Function> callback,
-                            v8::Local<v8::Value>& result);
 
   CollectionMode collectionMode() {
     auto res = collectionMode_.load(std::memory_order_relaxed);
@@ -221,7 +217,6 @@ class WallProfiler : public Nan::ObjectWrap {
   static NAN_METHOD(New);
   static NAN_METHOD(Start);
   static NAN_METHOD(Stop);
-  static NAN_METHOD(StopAndCollect);
   static NAN_METHOD(V8ProfilerStuckEventLoopDetected);
   static NAN_METHOD(Dispose);
   static NAN_MODULE_INIT(Init);

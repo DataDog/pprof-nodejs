@@ -17,16 +17,20 @@
 // Type Definitions based on implementation in bindings/
 
 export interface TimeProfile {
-  /** Time in nanoseconds at which profile was stopped. */
+  /** V8 timer value, in microseconds, at which profile was stopped. */
   endTime: number;
   topDownRoot: TimeProfileNode;
-  /** Time in nanoseconds at which profile was started. */
+  /** V8 timer value, in microseconds, at which profile was started. */
   startTime: number;
+  /**
+   * Microseconds to add to a V8 timer value (startTime, endTime) to get
+   * microseconds since the UNIX epoch. The same offset converts sample
+   * timestamps, so the converted startTime and endTime bracket them.
+   */
+  epochOffset?: number;
   hasCpuTime?: boolean;
   /** CPU time of non-JS threads, only reported for the main worker thread */
   nonJSThreadsCpuTime?: number;
-  /** Computed in C++ to avoid a full JS tree traversal. */
-  totalHitCount?: number;
 }
 
 export interface ProfileNode {

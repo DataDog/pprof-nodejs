@@ -18,9 +18,9 @@ import {Profile} from 'pprof-format';
 
 import {
   getAllocationProfile,
-  mapAllocationProfile,
   startSamplingHeapProfiler,
   stopSamplingHeapProfiler,
+  usesInPlacePruner,
   monitorOutOfMemory as monitorOutOfMemoryImported,
 } from './heap-profiler-bindings';
 import {
@@ -28,6 +28,11 @@ import {
   DEFAULT_COLUMN_NUMBERS,
   serializeHeapProfile,
 } from './profile-serializer';
+import {
+  CapturedProfile,
+  HeapProfileNormalizerOptions,
+  visitHeapProfile,
+} from './profile-normalizer';
 import {SourceMapper} from './sourcemapper/sourcemapper';
 import {
   AllocationProfileNode,
@@ -35,11 +40,19 @@ import {
   GenerateAllocationLabelsFunction,
 } from './v8-types';
 import {isMainThread} from 'worker_threads';
+import {logger} from './logger';
 
 let enabled = false;
 let heapIntervalBytes = 0;
-let heapStackDepth = 0;
 let startedWithAllocations = false;
+let warnedAllocationFallback = false;
+
+function isAllocationMode(): boolean {
+  if (startedWithAllocations && !usesInPlacePruner()) {
+    startedWithAllocations = false;
+  }
+  return startedWithAllocations;
+}
 
 /*
  * Collects a heap profile when heapProfiler is enabled. Otherwise throws
@@ -53,30 +66,9 @@ export function v8Profile():
   if (!enabled) {
     throw new Error('Heap profiler is not enabled.');
   }
-  return getAllocationProfile();
-}
-
-/**
- * Map the heap profile to a converted profile using callback function when
- * heapProfiler is enabled. Otherwise throws an error.
- *
- * WARNING: Nodes in the tree are only valid during the callback. Do not store
- * references to them. The memory is freed when the callback returns.
- *
- * @param callback - function to convert the heap profile to a converted
-  |file
- * @returns <T> converted profile
- */
-export function v8ProfileV2<T>(
-  callback: (root: AllocationProfileNode) => T,
-): T {
-  if (!enabled) {
-    throw new Error('Heap profiler is not enabled.');
-  }
-  if (startedWithAllocations) {
-    throw new Error('profileV2 does not support allocation mode.');
-  }
-  return mapAllocationProfile(callback);
+  const root = getAllocationProfile();
+  isAllocationMode();
+  return root;
 }
 
 /**
@@ -92,75 +84,84 @@ export function profile(
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
-  const result = convertProfile(
-    v8Profile(),
+  const {root, allocations} = collectProfile();
+  return convertProfileWithMode(
+    root,
+    allocations,
     ignoreSamplePath,
     sourceMapper,
     generateLabels,
     columnNumbers,
   );
-  // In allocation mode V8 keeps every sampled object (live + collected-by-GC)
-  // in an append-only buffer that's only freed by stopSamplingHeapProfiler.
-  // Without this reset, each call to getAllocationProfile re-reads the entire
-  // history, so alloc_* totals grow linearly with wall-clock time and V8's
-  // internal sample buffer leaks for the lifetime of the process.
-  if (startedWithAllocations) {
-    stopSamplingHeapProfiler();
-    startSamplingHeapProfiler(heapIntervalBytes, heapStackDepth, true);
-  }
-  return result;
 }
 
-export function convertProfile(
+/** Options of a heap profile's normalization, set when it is captured. */
+export type HeapProfileCaptureOptions = Pick<
+  HeapProfileNormalizerOptions,
+  'ignoreSamplesPath' | 'sourceMapper' | 'generateLabels'
+>;
+
+/**
+ * Like profile(), but captures the profile to be visited later, instead of
+ * serializing it as pprof: see {@link CapturedProfile}. Collecting the profile
+ * from V8, and in allocation mode pruning dead samples, happens now.
+ * `generateLabels` runs when the profile is visited. Throws if heap profiler
+ * is not enabled.
+ */
+export function capture(
+  options: HeapProfileCaptureOptions = {},
+): CapturedProfile {
+  const {root, allocations} = collectProfile();
+  const profile = addExternalMemoryNode(root, allocations);
+  const normalizerOptions: HeapProfileNormalizerOptions = {
+    ...options,
+    startTimeNanos: BigInt(Date.now()) * 1_000_000n,
+    intervalBytes: heapIntervalBytes,
+    allocations,
+  };
+  return {
+    visit: visitor => visitHeapProfile(profile, visitor, normalizerOptions),
+  };
+}
+
+function collectProfile(): {
+  root: AllocationProfileNode | AllocationProfileNodeWithStats;
+  allocations: boolean;
+} {
+  const allocations = isAllocationMode();
+  const root = v8Profile();
+  return {root, allocations: hasAllocationStats(root) ?? allocations};
+}
+
+function hasAllocationStats(
   rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+): boolean | undefined {
+  const stack: Array<AllocationProfileNode | AllocationProfileNodeWithStats> = [
+    rootNode,
+  ];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.allocations.length > 0) {
+      return 'inuseObjects' in node.allocations[0];
+    }
+    for (const child of node.children) {
+      stack.push(child);
+    }
+  }
+  return undefined;
+}
+
+function convertProfileWithMode(
+  rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+  allocations: boolean,
   ignoreSamplePath?: string,
   sourceMapper?: SourceMapper,
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
-  const allocations = startedWithAllocations;
-  const startTimeNanos = Date.now() * 1000 * 1000;
-  // Add node for external memory usage.
-  // Current type definitions do not have external.
-  // TODO: remove any once type definition is updated to include external.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const {external}: {external: number} = process.memoryUsage() as any;
-  let root: AllocationProfileNode | AllocationProfileNodeWithStats;
-  if (external > 0) {
-    if (allocations) {
-      const externalNode: AllocationProfileNodeWithStats = {
-        name: '(external)',
-        scriptName: '',
-        children: [],
-        allocations: [
-          {
-            inuseObjects: 1,
-            inuseSpaceBytes: external,
-            allocObjects: 1,
-            allocSpaceBytes: external,
-          },
-        ],
-      };
-      const allocationRoot = rootNode as AllocationProfileNodeWithStats;
-      root = {
-        ...allocationRoot,
-        children: [...allocationRoot.children, externalNode],
-      };
-    } else {
-      const externalNode: AllocationProfileNode = {
-        name: '(external)',
-        scriptName: '',
-        children: [],
-        allocations: [{sizeBytes: external, count: 1}],
-      };
-      const heapRoot = rootNode as AllocationProfileNode;
-      root = {...heapRoot, children: [...heapRoot.children, externalNode]};
-    }
-  } else {
-    root = rootNode;
-  }
+  const startTimeNanos = BigInt(Date.now()) * 1_000_000n;
   return serializeHeapProfile(
-    root,
+    addExternalMemoryNode(rootNode, allocations),
     startTimeNanos,
     heapIntervalBytes,
     ignoreSamplePath,
@@ -171,29 +172,67 @@ export function convertProfile(
   );
 }
 
-/**
- * Collects a profile and returns it serialized in pprof format using lazy V2 API.
- * Throws if heap profiler is not enabled.
- *
- * @param ignoreSamplePath
- * @param sourceMapper
- * @param generateLabels
- */
-export function profileV2(
+export function convertProfile(
+  rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
   ignoreSamplePath?: string,
   sourceMapper?: SourceMapper,
   generateLabels?: GenerateAllocationLabelsFunction,
   columnNumbers: ColumnNumbers = DEFAULT_COLUMN_NUMBERS,
 ): Profile {
-  return v8ProfileV2(root => {
-    return convertProfile(
-      root,
-      ignoreSamplePath,
-      sourceMapper,
-      generateLabels,
-      columnNumbers,
-    );
-  });
+  const allocations = hasAllocationStats(rootNode) ?? startedWithAllocations;
+  return convertProfileWithMode(
+    rootNode,
+    allocations,
+    ignoreSamplePath,
+    sourceMapper,
+    generateLabels,
+    columnNumbers,
+  );
+}
+
+/**
+ * Returns the profile with a node for external memory usage added under the
+ * root, if there is any external memory. Does not modify the input.
+ */
+function addExternalMemoryNode(
+  rootNode: AllocationProfileNode | AllocationProfileNodeWithStats,
+  allocations: boolean,
+): AllocationProfileNode | AllocationProfileNodeWithStats {
+  // Current type definitions do not have external.
+  // TODO: remove any once type definition is updated to include external.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const {external}: {external: number} = process.memoryUsage() as any;
+  if (external <= 0) {
+    return rootNode;
+  }
+  if (allocations) {
+    const externalNode: AllocationProfileNodeWithStats = {
+      name: '(external)',
+      scriptName: '',
+      children: [],
+      allocations: [
+        {
+          inuseObjects: 1,
+          inuseSpaceBytes: external,
+          allocObjects: 0,
+          allocSpaceBytes: 0,
+        },
+      ],
+    };
+    const allocationRoot = rootNode as AllocationProfileNodeWithStats;
+    return {
+      ...allocationRoot,
+      children: [...allocationRoot.children, externalNode],
+    };
+  }
+  const externalNode: AllocationProfileNode = {
+    name: '(external)',
+    scriptName: '',
+    children: [],
+    allocations: [{sizeBytes: external, count: 1}],
+  };
+  const heapRoot = rootNode as AllocationProfileNode;
+  return {...heapRoot, children: [...heapRoot.children, externalNode]};
 }
 
 /**
@@ -204,9 +243,10 @@ export function profileV2(
  * @param intervalBytes - average number of bytes between samples.
  * @param stackDepth - maximum stack depth for samples collected.
  * @param allocations - include total allocation samples in the profile.
- *   When true, each call to `profile()` forces a full GC (via
- *   v8::HeapProfiler::kSamplingForceGC) to classify sampled objects as
- *   live/dead, which adds a measurable pause. Requires Node.js >= 26.
+ *   Retains samples of objects collected by GC. Liveness reflects the most
+ *   recent GC; collecting a profile does not force one. Requires Node.js 26 on
+ *   non-Windows platforms; otherwise falls back to live-only mode (Node.js
+ *   < 26 throws).
  */
 export function start(
   intervalBytes: number,
@@ -218,10 +258,15 @@ export function start(
       `Heap profiler is already started  with intervalBytes ${heapIntervalBytes} and stackDepth ${stackDepth}`,
     );
   }
-  heapIntervalBytes = intervalBytes;
-  heapStackDepth = stackDepth;
-  startedWithAllocations = allocations;
   startSamplingHeapProfiler(intervalBytes, stackDepth, allocations);
+  heapIntervalBytes = intervalBytes;
+  startedWithAllocations = allocations && usesInPlacePruner();
+  if (allocations && !startedWithAllocations && !warnedAllocationFallback) {
+    warnedAllocationFallback = true;
+    logger.warn(
+      'Allocation profiling is unavailable on this runtime; falling back to live-only heap profiling.',
+    );
+  }
   enabled = true;
 }
 

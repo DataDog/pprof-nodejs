@@ -33,7 +33,7 @@ PerIsolateData* PerIsolateData::For(v8::Isolate* isolate) {
     return &maybe->second;
   }
 
-  per_isolate_data_.emplace(std::make_pair(isolate, PerIsolateData()));
+  per_isolate_data_.emplace(isolate, PerIsolateData());
 
   auto pair = per_isolate_data_.find(isolate);
   auto perIsolateData = &pair->second;
@@ -41,8 +41,13 @@ PerIsolateData* PerIsolateData::For(v8::Isolate* isolate) {
   node::AddEnvironmentCleanupHook(
       isolate,
       [](void* data) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        per_isolate_data_.erase(static_cast<v8::Isolate*>(data));
+        // Extract under the lock and destroy outside so ~HeapProfilerState()
+        // (and V8's StopSamplingHeapProfiler()) never block other isolates.
+        std::unordered_map<v8::Isolate*, PerIsolateData>::node_type doomed;
+        {
+          const std::lock_guard<std::mutex> lock(mutex);
+          doomed = per_isolate_data_.extract(static_cast<v8::Isolate*>(data));
+        }
       },
       isolate);
 
@@ -51,14 +56,6 @@ PerIsolateData* PerIsolateData::For(v8::Isolate* isolate) {
 
 Nan::Global<v8::Function>& PerIsolateData::WallProfilerConstructor() {
   return wall_profiler_constructor;
-}
-
-Nan::Global<v8::Function>& PerIsolateData::AllocationNodeConstructor() {
-  return allocation_node_constructor;
-}
-
-Nan::Global<v8::Function>& PerIsolateData::TimeProfileNodeConstructor() {
-  return time_profile_node_constructor;
 }
 
 std::shared_ptr<HeapProfilerState>& PerIsolateData::GetHeapProfilerState() {

@@ -14,6 +14,7 @@
                         "sources": [
                             "bindings/profilers/heap.cc",
                             "bindings/profilers/near-oom.cc",
+                            "bindings/profilers/sampling-heap-pruner.cc",
                             "bindings/profilers/wall.cc",
                             "bindings/per-isolate-data.cc",
                             "bindings/thread-cpu-clock.cc",
@@ -22,7 +23,6 @@
                             "bindings/binding.cc",
                             "bindings/map-get.cc",
                             "bindings/allocation-profile.cc",
-                            "bindings/allocation-profile-node.cc",
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
@@ -42,6 +42,7 @@
                         "sources": [
                             "bindings/profilers/heap.cc",
                             "bindings/profilers/near-oom.cc",
+                            "bindings/profilers/sampling-heap-pruner.cc",
                             "bindings/profilers/wall.cc",
                             "bindings/per-isolate-data.cc",
                             "bindings/thread-cpu-clock.cc",
@@ -49,7 +50,6 @@
                             "bindings/translate-time-profile.cc",
                             "bindings/test/binding.cc",
                             "bindings/allocation-profile.cc",
-                            "bindings/allocation-profile-node.cc",
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
@@ -82,7 +82,7 @@
             ["OS == 'linux'",
                 {
                 "cflags+":
-                    ["-Wno-deprecated-declarations"],
+                    ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations"],
                 "cflags_cc!": ["-std=gnu++14", "-std=gnu++1y", "-std=gnu++20" ],
                 "cflags_cc": ["-std=gnu++2a"],
                 "conditions": [
@@ -102,6 +102,9 @@
                     'MACOSX_DEPLOYMENT_TARGET': '11',
                     'CLANG_CXX_LANGUAGE_STANDARD': 'c++20',
                     'OTHER_CFLAGS+': [
+                        "-Wall",
+                        "-Wextra",
+                        "-Wno-unused-parameter", # V8/Node headers have many unused parameters
                         "-Wno-deprecated-declarations",
                         "-Wno-cast-function-type-mismatch", # clang17 now warns about casts between incompatible function types and v8 has some of those
                         "-Wno-unknown-warning-option", # "-Wcast-function-type-mismatch" is not a valid warning option for clang < 17

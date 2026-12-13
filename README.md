@@ -102,6 +102,21 @@ Install [`pprof`][npm-url] with `npm` or add to your `package.json`.
           const profile = await pprof.heap.v8Profile();
         ```
 
+### Upgrading from 5.x
+
+Version 6 removes the lazy V2 methods.
+
+- Replace `time.profileV2()` with `time.profile()`.
+- Replace the `stopV2()` deep import with `time.stop()`.
+- Replace `heap.profileV2()` with `heap.profile()`.
+- Replace the `v8ProfileV2(callback)` deep import with `callback(heap.v8Profile())`.
+
+If your TypeScript callback takes `AllocationProfileNode`, keep allocation
+mode disabled and call `callback(heap.v8Profile() as AllocationProfileNode)`.
+
+The replacement methods copy profile data from V8. Collecting a large profile
+can use more memory.
+
 [build-image]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml/badge.svg?branch=main
 [build-url]: https://github.com/Datadog/pprof-nodejs/actions/workflows/build.yml
 [npm-image]: https://badge.fury.io/js/@datadog%2Fpprof.svg

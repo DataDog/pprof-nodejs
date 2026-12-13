@@ -940,20 +940,9 @@ function captureBytes(opts: {
         const pca = getProcessContextAttributes(keys);
         strictAssert.equal(pca['threadlocal.schema_version'], 'nodejs_v1_dev');
         strictAssert.deepEqual(pca['threadlocal.attribute_key_map'], keys);
-        strictAssert.equal(pca['threadlocal.js_object_record_offset'], 0x18);
-        strictAssert.equal(pca['threadlocal.tagged_size'], 8);
-        strictAssert.equal(pca['threadlocal.js_map_table_offset'], 0x18);
-        strictAssert.equal(
-          pca['threadlocal.ordered_hash_map_header_size'],
-          0x10,
-        );
         strictAssert.deepEqual(Object.keys(pca).sort(), [
           'threadlocal.attribute_key_map',
-          'threadlocal.js_map_table_offset',
-          'threadlocal.js_object_record_offset',
-          'threadlocal.ordered_hash_map_header_size',
           'threadlocal.schema_version',
-          'threadlocal.tagged_size',
         ]);
       });
 
@@ -976,6 +965,18 @@ function captureBytes(opts: {
     });
 
     describe('discovery contract', () => {
+      it('places internal field 0 at the record slot offset it publishes', () => {
+        // The offset differs between V8 versions, so the addon checks at load
+        // time that it matches where V8 actually puts the field.
+        const addon = require('node-gyp-build')(
+          join(__dirname, '..', '..'),
+        ) as {
+          otelThreadCtxRecordSlotOffsetHolds: boolean;
+        };
+        strictAssert.equal(addon.otelThreadCtxRecordSlotOffsetHolds, true);
+        assert.doesNotThrow(() => getProcessContextAttributes([]));
+      });
+
       it('exports otel_thread_ctx_nodejs_v1 as a TLS dynsym', function () {
         const addon = join(
           __dirname,

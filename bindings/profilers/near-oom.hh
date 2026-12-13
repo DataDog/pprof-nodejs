@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "sampling-heap-pruner.hh"
 #include "translate-heap-profile.hh"
 
 #include <cstdint>
@@ -52,9 +53,10 @@ struct HeapProfilerState {
     // state to work with; anything below that can trigger a GC must not be able
     // to reach it.
     UninstallNearHeapLimitCallback();
+    pruner.Reset();
 
     auto profiler = isolate->GetHeapProfiler();
-    if (profiler) {
+    if (!stopped && profiler) {
       profiler->StopSamplingHeapProfiler();
     }
 
@@ -121,13 +123,14 @@ struct HeapProfilerState {
   uv_async_t* async = nullptr;
   std::shared_ptr<Node> profile;
   std::vector<std::string> export_command;
-  bool allocations = false;
+  SamplingHeapPruner pruner;
   bool dumpProfileOnStderr = false;
   Nan::Callback callback;
   uint32_t callbackMode = 0;
   bool isMainThread = true;
   bool callbackInstalled = false;
   bool insideCallback = false;
+  bool stopped = false;
 };
 
 }  // namespace dd

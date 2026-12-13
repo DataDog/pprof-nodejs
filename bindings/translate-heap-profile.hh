@@ -29,12 +29,10 @@ namespace dd {
 struct Node {
   struct Allocation {
     size_t size = 0;
-    // v8's per-size count, which the stderr dump and the export render.
-    uint32_t count = 0;
-    // Rebuilt from the profile's samples, and equal to count outside
-    // allocation mode, where v8 reports no live/allocated split.
-    uint64_t inuse_objects = 0;
-    uint64_t alloc_objects = 0;
+    // Live object count (capped to unsigned int) for stderr dump and JSON
+    // export.
+    unsigned int count = 0;
+    AllocationProfileNodeStats stats;
   };
 
   std::string name;
@@ -44,13 +42,14 @@ struct Node {
   int script_id;
   std::vector<std::shared_ptr<Node>> children;
   std::vector<Allocation> allocations;
-  // Set on every node iff the profile was captured in allocation mode.
+  // Set on every node iff the profile was captured with allocation stats.
   bool has_allocation_stats = false;
 };
 
 std::shared_ptr<Node> TranslateAllocationProfileToCpp(
     v8::AllocationProfile::Node* node,
-    const AllocationProfileNodeStatsMap* allocation_stats);
+    const AllocationProfileNodeStatsMap* stats = nullptr,
+    bool with_allocation_stats = false);
 
 v8::Local<v8::Value> TranslateAllocationProfile(Node* node);
 v8::Local<v8::Value> TranslateAllocationProfile(

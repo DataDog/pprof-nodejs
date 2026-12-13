@@ -15,18 +15,17 @@
  */
 
 #include "translate-heap-profile.hh"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
 #include <nan.h>
 #include "profile-translator.hh"
 
 namespace dd {
 
 namespace {
-const AllocationProfileSizeStatsMap* FindNodeStats(
-    const AllocationProfileNodeStatsMap& allocation_stats, uint32_t node_id) {
-  auto node_stats = allocation_stats.find(node_id);
-  return node_stats == allocation_stats.end() ? nullptr : &node_stats->second;
-}
-
 class HeapProfileTranslator : ProfileTranslator {
 #define NODE_FIELDS                                                            \
   X(name)                                                                      \
@@ -48,32 +47,83 @@ class HeapProfileTranslator : ProfileTranslator {
 
  public:
   v8::Local<v8::Value> TranslateAllocationProfile(
+      v8::AllocationProfile::Node* node) {
+    v8::EscapableHandleScope scope(isolate);
+    v8::Local<v8::Array> children = NewArray(node->children.size());
+    for (size_t i = 0; i < node->children.size(); i++) {
+      Set(children, i, TranslateAllocationProfile(node->children[i]));
+    }
+
+    v8::Local<v8::Array> allocations = NewArray(node->allocations.size());
+    for (size_t i = 0; i < node->allocations.size(); i++) {
+      auto alloc = node->allocations[i];
+      Set(allocations,
+          i,
+          CreateAllocation(NewNumber(alloc.count), NewNumber(alloc.size)));
+    }
+
+    return scope.Escape(CreateNode(node->name,
+                                   node->script_name,
+                                   NewInteger(node->script_id),
+                                   NewInteger(node->line_number),
+                                   NewInteger(node->column_number),
+                                   children,
+                                   allocations));
+  }
+
+  v8::Local<v8::Value> TranslateAllocationProfile(
       v8::AllocationProfile::Node* node,
       const AllocationProfileNodeStatsMap* allocation_stats) {
+    if (!allocation_stats) {
+      return TranslateAllocationProfile(node);
+    }
+    const AllocationStatKeys keys(isolate);
+    return TranslateAllocationNode(node, *allocation_stats, keys);
+  }
+
+  v8::Local<v8::Value> TranslateAllocationProfile(Node* node) {
+    if (node->has_allocation_stats) {
+      const AllocationStatKeys keys(isolate);
+      return TranslateCppNode(node, isolate->GetCurrentContext(), &keys);
+    }
+    return TranslateCppNode(node, v8::Local<v8::Context>(), nullptr);
+  }
+
+ private:
+  v8::Local<v8::Value> TranslateAllocationNode(
+      v8::AllocationProfile::Node* node,
+      const AllocationProfileNodeStatsMap& allocation_stats,
+      const AllocationStatKeys& keys) {
+    v8::EscapableHandleScope scope(isolate);
     v8::Local<v8::Array> children = NewArray(node->children.size());
     for (size_t i = 0; i < node->children.size(); i++) {
       Set(children,
           i,
-          TranslateAllocationProfile(node->children[i], allocation_stats));
+          TranslateAllocationNode(node->children[i], allocation_stats, keys));
     }
 
-    return CreateNode(
-        node->name,
-        node->script_name,
-        NewInteger(node->script_id),
-        NewInteger(node->line_number),
-        NewInteger(node->column_number),
-        children,
-        allocation_stats
-            ? TranslateAllocationStats(
-                  isolate, FindNodeStats(*allocation_stats, node->node_id))
-            : TranslateAllocations(node->allocations));
+    auto node_stats = allocation_stats.find(node->node_id);
+    v8::Local<v8::Array> allocations =
+        (node_stats == allocation_stats.end() || node_stats->second.empty())
+            ? NewArray(0)
+            : TranslateAllocationStats(isolate, &node_stats->second, &keys);
+
+    return scope.Escape(CreateNode(node->name,
+                                   node->script_name,
+                                   NewInteger(node->script_id),
+                                   NewInteger(node->line_number),
+                                   NewInteger(node->column_number),
+                                   children,
+                                   allocations));
   }
 
-  v8::Local<v8::Value> TranslateAllocationProfile(Node* node) {
+  v8::Local<v8::Value> TranslateCppNode(Node* node,
+                                        v8::Local<v8::Context> ctx,
+                                        const AllocationStatKeys* keys) {
+    v8::EscapableHandleScope scope(isolate);
     v8::Local<v8::Array> children = NewArray(node->children.size());
     for (size_t i = 0; i < node->children.size(); i++) {
-      Set(children, i, TranslateAllocationProfile(node->children[i].get()));
+      Set(children, i, TranslateCppNode(node->children[i].get(), ctx, keys));
     }
 
     v8::Local<v8::Array> allocations = NewArray(node->allocations.size());
@@ -81,31 +131,18 @@ class HeapProfileTranslator : ProfileTranslator {
       const auto& alloc = node->allocations[i];
       Set(allocations,
           i,
-          node->has_allocation_stats ? CreateAllocationStats(alloc)
-                                     : CreateAllocation(NewNumber(alloc.count),
-                                                        NewNumber(alloc.size)));
+          keys ? CreateAllocationObject(ctx, isolate, *keys, alloc.stats)
+               : CreateAllocation(NewNumber(alloc.count),
+                                  NewNumber(alloc.size)));
     }
 
-    return CreateNode(NewString(node->name.c_str()),
-                      NewString(node->script_name.c_str()),
-                      NewInteger(node->script_id),
-                      NewInteger(node->line_number),
-                      NewInteger(node->column_number),
-                      children,
-                      allocations);
-  }
-
- private:
-  v8::Local<v8::Array> TranslateAllocations(
-      const std::vector<v8::AllocationProfile::Allocation>& node_allocations) {
-    v8::Local<v8::Array> allocations = NewArray(node_allocations.size());
-    for (size_t i = 0; i < node_allocations.size(); i++) {
-      auto alloc = node_allocations[i];
-      Set(allocations,
-          i,
-          CreateAllocation(NewNumber(alloc.count), NewNumber(alloc.size)));
-    }
-    return allocations;
+    return scope.Escape(CreateNode(NewString(node->name.c_str()),
+                                   NewString(node->script_name.c_str()),
+                                   NewInteger(node->script_id),
+                                   NewInteger(node->line_number),
+                                   NewInteger(node->column_number),
+                                   children,
+                                   allocations));
   }
 
   v8::Local<v8::Object> CreateNode(v8::Local<v8::String> name,
@@ -133,24 +170,62 @@ class HeapProfileTranslator : ProfileTranslator {
     return js_alloc;
   }
 
-  // Shares the object shape with the non-detached path in allocation-profile.
-  v8::Local<v8::Object> CreateAllocationStats(const Node::Allocation& alloc) {
-    AllocationProfileNodeStats stats;
-    stats.inuse_objects = alloc.inuse_objects;
-    stats.alloc_objects = alloc.alloc_objects;
-    stats.inuse_space_bytes = alloc.inuse_objects * alloc.size;
-    stats.alloc_space_bytes = alloc.alloc_objects * alloc.size;
-    return CreateAllocationObject(isolate, stats);
+ public:
+  HeapProfileTranslator() = default;
+};
+
+std::shared_ptr<Node> TranslateAllocationProfileToCppImpl(
+    v8::AllocationProfile::Node* node,
+    const AllocationProfileNodeStatsMap* stats,
+    bool with_allocation_stats,
+    bool is_root) {
+  std::vector<std::shared_ptr<Node>> children;
+  children.reserve(node->children.size());
+  for (auto& child : node->children) {
+    auto translated = TranslateAllocationProfileToCppImpl(
+        child, stats, with_allocation_stats, false);
+    if (translated) {
+      children.push_back(std::move(translated));
+    }
   }
 
- public:
-  explicit HeapProfileTranslator() {}
-};
-}  // namespace
+  std::vector<Node::Allocation> allocations;
+  if (stats) {
+    auto it = stats->find(node->node_id);
+    if (it != stats->end()) {
+      allocations.reserve(it->second.size());
+      for (const auto& entry : it->second) {
+        const auto& entry_stats = entry.second;
+        const bool keep = with_allocation_stats
+                              ? (entry_stats.inuse_objects > 0 ||
+                                 entry_stats.alloc_objects > 0)
+                              : (entry_stats.inuse_objects > 0);
+        if (keep) {
+          const uint64_t capped =
+              std::min<uint64_t>(entry_stats.inuse_objects,
+                                 std::numeric_limits<unsigned int>::max());
+          allocations.push_back(
+              {entry.first, static_cast<unsigned int>(capped), entry_stats});
+        }
+      }
+      if (allocations.size() > 1) {
+        std::sort(allocations.begin(),
+                  allocations.end(),
+                  [](const Node::Allocation& a, const Node::Allocation& b) {
+                    return a.size < b.size;
+                  });
+      }
+    }
+    if (!is_root && allocations.empty() && children.empty()) {
+      return nullptr;
+    }
+  } else {
+    allocations.reserve(node->allocations.size());
+    for (const auto& allocation : node->allocations) {
+      allocations.push_back({allocation.size, allocation.count, {}});
+    }
+  }
 
-std::shared_ptr<Node> TranslateAllocationProfileToCpp(
-    v8::AllocationProfile::Node* node,
-    const AllocationProfileNodeStatsMap* allocation_stats) {
   auto new_node = std::make_shared<Node>();
   new_node->line_number = node->line_number;
   new_node->column_number = node->column_number;
@@ -159,35 +234,19 @@ std::shared_ptr<Node> TranslateAllocationProfileToCpp(
   new_node->name.assign(*name, name.length());
   Nan::Utf8String script_name(node->script_name);
   new_node->script_name.assign(*script_name, script_name.length());
-
-  new_node->children.reserve(node->children.size());
-  for (auto& child : node->children) {
-    new_node->children.push_back(
-        TranslateAllocationProfileToCpp(child, allocation_stats));
-  }
-
-  // Join now: the samples these node_ids key into are freed on return.
-  new_node->has_allocation_stats = allocation_stats != nullptr;
-  const auto* stats = allocation_stats
-                          ? FindNodeStats(*allocation_stats, node->node_id)
-                          : nullptr;
-  new_node->allocations.reserve(node->allocations.size());
-  for (const auto& alloc : node->allocations) {
-    Node::Allocation out;
-    out.size = alloc.size;
-    out.count = alloc.count;
-    out.inuse_objects = alloc.count;
-    out.alloc_objects = alloc.count;
-    if (stats) {
-      auto size_stats = stats->find(alloc.size);
-      if (size_stats != stats->end()) {
-        out.inuse_objects = size_stats->second.inuse_objects;
-        out.alloc_objects = size_stats->second.alloc_objects;
-      }
-    }
-    new_node->allocations.push_back(out);
-  }
+  new_node->children = std::move(children);
+  new_node->allocations = std::move(allocations);
+  new_node->has_allocation_stats = with_allocation_stats;
   return new_node;
+}
+}  // namespace
+
+std::shared_ptr<Node> TranslateAllocationProfileToCpp(
+    v8::AllocationProfile::Node* node,
+    const AllocationProfileNodeStatsMap* stats,
+    bool with_allocation_stats) {
+  return TranslateAllocationProfileToCppImpl(
+      node, stats, with_allocation_stats, true);
 }
 
 v8::Local<v8::Value> TranslateAllocationProfile(

@@ -21,9 +21,14 @@ import {
   ColumnNumbers,
   DEFAULT_COLUMN_NUMBERS,
   serializeTimeProfile,
+} from './profile-serializer';
+import {
+  CapturedProfile,
   GARBAGE_COLLECTION_FUNCTION_NAME,
   NON_JS_THREADS_FUNCTION_NAME,
-} from './profile-serializer';
+  TimeProfileNormalizerOptions,
+  visitTimeProfile,
+} from './profile-normalizer';
 import {SourceMapper} from './sourcemapper/sourcemapper';
 import {
   TimeProfiler,
@@ -45,14 +50,7 @@ const DEFAULT_DURATION_MILLIS: Milliseconds = 60000;
 type Microseconds = number;
 type Milliseconds = number;
 
-type NativeTimeProfiler = InstanceType<typeof TimeProfiler> & {
-  stopAndCollect?: <T>(
-    restart: boolean,
-    callback: (profile: TimeProfile) => T,
-  ) => T;
-};
-
-let gProfiler: NativeTimeProfiler | undefined;
+let gProfiler: InstanceType<typeof TimeProfiler> | undefined;
 let gStore: AsyncLocalStorage<unknown> | undefined;
 let gSourceMapper: SourceMapper | undefined;
 let gIntervalMicros: Microseconds;
@@ -143,13 +141,6 @@ export async function profile(
   return stop();
 }
 
-export async function profileV2(options: TimeProfilerOptions = {}) {
-  options = {...DEFAULT_OPTIONS, ...options};
-  start(options);
-  await setTimeout(options.durationMillis!);
-  return stopV2();
-}
-
 // Temporarily retained for backwards compatibility with older tracer
 export function start(options: TimeProfilerOptions = {}) {
   options = {...DEFAULT_OPTIONS, ...options};
@@ -178,6 +169,23 @@ export function stop(
   generateLabels?: GenerateTimeLabelsFunction,
   lowCardinalityLabels?: string[],
 ): Profile {
+  return stopAndProcess(restart, profile =>
+    serializeTimeProfile(
+      profile,
+      gIntervalMicros,
+      gSourceMapper,
+      true,
+      generateLabels,
+      lowCardinalityLabels,
+      gColumnNumbers,
+    ),
+  );
+}
+
+function stopAndProcess<T>(
+  restart: boolean,
+  processProfile: (profile: TimeProfile) => T,
+): T {
   if (!gProfiler) {
     throw new Error('Wall profiler is not started');
   }
@@ -185,66 +193,55 @@ export function stop(
   const profile = gProfiler.stop(restart);
 
   if (restart) {
-    // Restart the profiler *before* serializing so the cost of serialization is
+    // Restart the profiler *before* processing so the cost of processing is
     // captured in the next profile. handleStopRestart() does not dispose of the
     // source mapper, so the source-map resolution below is unaffected.
     handleStopRestart();
+    return processProfile(profile);
   }
 
-  const serializedProfile = serializeTimeProfile(
-    profile,
-    gIntervalMicros,
-    gSourceMapper,
-    true,
-    generateLabels,
-    lowCardinalityLabels,
-    gColumnNumbers,
-  );
-
-  if (!restart) {
-    // Tear down *after* serializing: handleStopNoRestart() clears gSourceMapper
-    // (and disposes gProfiler), so serializing afterwards would drop source-map
+  try {
+    return processProfile(profile);
+  } finally {
+    // Tear down *after* processing: handleStopNoRestart() clears gSourceMapper
+    // (and disposes gProfiler), so processing afterwards would drop source-map
     // resolution and leave transpiled frames pointing at the generated files
-    // instead of the original sources.
+    // instead of the original sources. Tear down even if processing throws,
+    // since the native profiler has already stopped.
     handleStopNoRestart();
   }
-
-  return serializedProfile;
 }
 
-/**
- * Same as stop() but uses the lazy callback path: serialization happens inside
- * a native callback while the V8 profile is still alive.
- * This reduces memory overhead.
- */
-export function stopV2(
-  restart = false,
-  generateLabels?: GenerateTimeLabelsFunction,
-  lowCardinalityLabels?: string[],
-) {
-  if (!gProfiler) {
-    throw new Error('Wall profiler is not started');
-  }
+/** Options of a time profile's normalization, set when it is captured. */
+export type TimeProfileCaptureOptions = Pick<
+  TimeProfileNormalizerOptions,
+  'generateLabels' | 'samplePerContext'
+>;
 
-  const serializedProfile = gProfiler.stopAndCollect(
-    restart,
-    (profile: TimeProfile) =>
-      serializeTimeProfile(
-        profile,
-        gIntervalMicros,
-        gSourceMapper,
-        true,
-        generateLabels,
-        lowCardinalityLabels,
-        gColumnNumbers,
-      ),
-  );
-  if (restart) {
-    handleStopRestart();
-  } else {
-    handleStopNoRestart();
-  }
-  return serializedProfile;
+/**
+ * Like stop(), but captures the profile to be visited later, instead of
+ * serializing it as pprof: see {@link CapturedProfile}. Stopping (and
+ * restarting) happens now, so visiting the profile is safe whatever the
+ * profiler does in the meantime. `generateLabels` runs when the profile is
+ * visited.
+ */
+export function stopAndCapture(
+  restart: boolean,
+  options: TimeProfileCaptureOptions = {},
+): CapturedProfile {
+  return stopAndProcess(restart, profile => {
+    // The profiler's state, e.g. the source mapper, which a stop without
+    // restart clears, is the profile's as it is captured
+    const normalizerOptions: TimeProfileNormalizerOptions = {
+      ...options,
+      intervalMicros: gIntervalMicros,
+      sourceMapper: gSourceMapper,
+      recomputeSamplingInterval: true,
+    };
+    return {
+      visit: visitor => visitTimeProfile(profile, visitor, normalizerOptions),
+    };
+  });
 }
 
 export function getState() {

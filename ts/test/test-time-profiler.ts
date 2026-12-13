@@ -17,10 +17,12 @@
 import * as sinon from 'sinon';
 import {isAsyncContextFrameActive} from '../src/async-context-frame';
 import {time, getNativeThreadId} from '../src';
-import {profileV2, stopV2} from '../src/time-profiler';
 import * as v8TimeProfiler from '../src/time-profiler-bindings';
+import * as profileNormalizer from '../src/profile-normalizer';
 import * as profileSerializer from '../src/profile-serializer';
+import {OtelProfilesBuilder} from '../src/otel-serializer';
 import {SourceMapper} from '../src/sourcemapper/sourcemapper';
+import {collect} from './normalized-profile';
 import {timeProfile, v8TimeProfile} from './profiles-for-tests';
 import {hrtime} from 'process';
 import {Label, Profile} from 'pprof-format';
@@ -28,7 +30,6 @@ import {AssertionError} from 'assert';
 import {GenerateTimeLabelsArgs, LabelSet} from '../src/v8-types';
 import {satisfies} from 'semver';
 import {setTimeout as setTimeoutPromise} from 'timers/promises';
-import {fork} from 'child_process';
 
 import assert from 'assert';
 
@@ -416,6 +417,38 @@ describe('Time Profiler', () => {
     });
   });
 
+  it('should put sample timestamps within the collection period', async function shouldBracketTimestamps() {
+    if (unsupportedPlatform) {
+      this.skip();
+    }
+    this.timeout(3000);
+
+    time.start({
+      intervalMicros: PROFILE_OPTIONS.intervalMicros,
+      withContexts: true,
+    });
+    const testStart = hrtime.bigint();
+    while (hrtime.bigint() - testStart < 200_000_000n) {
+      time.setContext({});
+      await setTimeoutPromise(1);
+    }
+    const profile = collect(
+      time.stopAndCapture(false, {samplePerContext: true}),
+    );
+    const timestamps = profile.samples
+      .map(sample => sample.timestamp)
+      .filter(timestamp => timestamp !== undefined) as bigint[];
+    assert.ok(timestamps.length > 0, 'has timestamped samples');
+    const start = profile.startTimeNanos!;
+    const end = start + BigInt(Math.round(profile.durationNanos!));
+    for (const timestamp of timestamps) {
+      assert.ok(
+        timestamp >= start && timestamp <= end,
+        `${timestamp} outside [${start}, ${end}]`,
+      );
+    }
+  });
+
   it('should have async IDs when enabled', async function shouldCollectAsyncIDs() {
     if (!(collectAsyncId && ['darwin', 'linux'].includes(process.platform))) {
       this.skip();
@@ -498,6 +531,20 @@ describe('Time Profiler', () => {
       assert.deepEqual(timeProfile, profile);
     });
 
+    it('should stay usable when processing the stopped profile throws', () => {
+      const boom = () => {
+        throw new Error('boom');
+      };
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      assert.throws(() => time.stop(false, boom), /boom/);
+      assert.ok(!time.isStarted(), 'stopped despite the error');
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      assert.throws(() => time.stop(true, boom), /boom/);
+      assert.ok(time.isStarted(), 'still running after a restart');
+      time.stop();
+      assert.ok(!time.isStarted());
+    });
+
     it('should be able to restart when stopping', async () => {
       time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
       timeProfilerStub.start.resetHistory();
@@ -520,6 +567,94 @@ describe('Time Profiler', () => {
 
       sinon.assert.notCalled(timeProfilerStub.start);
       sinon.assert.calledOnce(timeProfilerStub.stop);
+    });
+
+    it('should capture a profile matching the serialized one', () => {
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      const normalized = collect(time.stopAndCapture(false));
+      assert.ok(!time.isStarted());
+      assert.strictEqual(normalized.samples.length, timeProfile.sample.length);
+      assert.strictEqual(normalized.frames.length, timeProfile.location.length);
+      assert.strictEqual(normalized.period, timeProfile.period);
+      assert.deepStrictEqual(
+        normalized.samples.map(s => s.values),
+        timeProfile.sample.map(s => s.value),
+      );
+    });
+
+    it('should have stopped when a captured profile is visited', () => {
+      const throwing = {
+        metadata: () => {
+          throw new Error('boom');
+        },
+        frame: () => 0,
+        stack: () => 0,
+        sample: () => {},
+      };
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      const stopped = time.stopAndCapture(false);
+      assert.ok(!time.isStarted(), 'stopped by the capture');
+      assert.throws(() => stopped.visit(throwing), /boom/);
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      const restarted = time.stopAndCapture(true);
+      assert.throws(() => restarted.visit(throwing), /boom/);
+      assert.ok(time.isStarted(), 'still running after a restart');
+      time.stopAndCapture(false).visit(new OtelProfilesBuilder().visitor());
+      assert.ok(!time.isStarted());
+    });
+
+    it('should visit a captured profile with the source mapper of the capture', () => {
+      // A stop without restart clears the source mapper, so the capture has
+      // to keep it for the visit
+      const sourceMapper = {} as unknown as SourceMapper;
+      const visitStub = sinon
+        .stub(profileNormalizer, 'visitTimeProfile')
+        .returns({hasMissingMapFiles: false});
+      try {
+        time.start({
+          intervalMicros: PROFILE_OPTIONS.intervalMicros,
+          sourceMapper,
+        });
+        const captured = time.stopAndCapture(false);
+        sinon.assert.notCalled(visitStub);
+        captured.visit(new OtelProfilesBuilder().visitor());
+        sinon.assert.calledOnce(visitStub);
+        assert.strictEqual(
+          visitStub.firstCall.args[2].sourceMapper,
+          sourceMapper,
+        );
+      } finally {
+        visitStub.restore();
+      }
+    });
+
+    it('should capture profiles to visit into a builder', () => {
+      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
+      timeProfilerStub.stop.resetHistory();
+      const builder = new OtelProfilesBuilder();
+      const captured = time.stopAndCapture(true);
+      sinon.assert.calledOnce(timeProfilerStub.stop);
+      assert.ok(time.isStarted(), 'still running after a restart');
+      assert.deepStrictEqual(captured.visit(builder.visitor()), {
+        hasMissingMapFiles: false,
+      });
+      time.stopAndCapture(false).visit(builder.visitor());
+      assert.ok(!time.isStarted());
+
+      const request = builder.build();
+      const profiles = request.resourceProfiles[0].scopeProfiles[0].profiles;
+      // Two visits of a profile without contexts (so its samples are summed,
+      // and the count keeps a profile) or CPU time: sample count and wall
+      assert.strictEqual(profiles.length, 4);
+      const expectedCount = timeProfile.sample.reduce(
+        (total, sample) => total + Number(sample.value[0]),
+        0,
+      );
+      const count = profiles[0].samples.reduce(
+        (total, sample) => total + Number(sample.values[0]),
+        0,
+      );
+      assert.strictEqual(count, expectedCount);
     });
 
     it('should serialize with the source mapper still set when stopping', () => {
@@ -564,145 +699,6 @@ describe('Time Profiler', () => {
       } finally {
         serializeStub.restore();
       }
-    });
-  });
-
-  describe('profileV2', () => {
-    it('should exclude program and idle time', async () => {
-      const profile = await time.profileV2(PROFILE_OPTIONS);
-      assert.ok(profile.stringTable);
-      assert.equal(profile.stringTable.strings!.indexOf('(program)'), -1);
-    });
-
-    it('should preserve line-number root children metadata in lazy view', function () {
-      if (unsupportedPlatform) {
-        this.skip();
-      }
-
-      function hotPath() {
-        const end = hrtime.bigint() + 2_000_000n;
-        while (hrtime.bigint() < end);
-      }
-
-      const profiler = new v8TimeProfiler.TimeProfiler({
-        intervalMicros: 100,
-        durationMillis: 200,
-        lineNumbers: true,
-        withContexts: false,
-        workaroundV8Bug: false,
-        collectCpuTime: false,
-        collectAsyncId: false,
-        useCPED: false,
-        isMainThread: true,
-      });
-
-      profiler.start();
-      try {
-        const deadline = Date.now() + 200;
-        while (Date.now() < deadline) {
-          hotPath();
-        }
-
-        let sawRootChildren = false;
-        let sawChildWithNonRootMetadata = false;
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        profiler.stopAndCollect(false, (profile: any) => {
-          const root = profile.topDownRoot as {
-            name: string;
-            scriptName: string;
-            scriptId: number;
-            children: Array<{
-              name: string;
-              scriptName: string;
-              scriptId: number;
-            }>;
-          };
-          const children = root.children;
-
-          sawRootChildren = children.length > 0;
-          sawChildWithNonRootMetadata = children.some(
-            child =>
-              child.name !== root.name ||
-              child.scriptName !== root.scriptName ||
-              child.scriptId !== root.scriptId,
-          );
-          return undefined;
-        });
-
-        assert(sawRootChildren, 'Expected root to have children');
-        assert(
-          sawChildWithNonRootMetadata,
-          'Line-number lazy root children should not collapse to root metadata',
-        );
-      } finally {
-        profiler.dispose();
-      }
-    });
-  });
-
-  describe('profileV2 (w/ stubs)', () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const sinonStubs: Array<sinon.SinonStub<any, any>> = [];
-    const timeProfilerStub = {
-      start: sinon.stub(),
-      // stopAndCollect invokes the callback synchronously with the raw profile,
-      // mirroring what the native binding does.
-      stopAndCollect: sinon
-        .stub()
-        .callsFake(
-          (_restart: boolean, cb: (p: typeof v8TimeProfile) => unknown) =>
-            cb(v8TimeProfile),
-        ),
-      dispose: sinon.stub(),
-      v8ProfilerStuckEventLoopDetected: sinon.stub().returns(0),
-    };
-
-    before(() => {
-      sinonStubs.push(
-        sinon.stub(v8TimeProfiler, 'TimeProfiler').returns(timeProfilerStub),
-      );
-      sinonStubs.push(sinon.stub(Date, 'now').returns(0));
-    });
-
-    after(() => {
-      sinonStubs.forEach(stub => stub.restore());
-    });
-
-    it('should profile during duration and finish profiling after duration', async () => {
-      let isProfiling = true;
-      void profileV2(PROFILE_OPTIONS).then(() => {
-        isProfiling = false;
-      });
-      await setTimeoutPromise(2 * PROFILE_OPTIONS.durationMillis);
-      assert.strictEqual(false, isProfiling, 'profiler is still running');
-    });
-
-    it('should return a profile equal to the expected profile', async () => {
-      const profile = await profileV2(PROFILE_OPTIONS);
-      assert.deepEqual(timeProfile, profile);
-    });
-
-    it('should be able to restart when stopping', async () => {
-      time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
-      timeProfilerStub.start.resetHistory();
-      timeProfilerStub.stopAndCollect.resetHistory();
-
-      assert.deepEqual(timeProfile, stopV2(true));
-      assert.equal(
-        time.v8ProfilerStuckEventLoopDetected(),
-        0,
-        'v8 bug detected',
-      );
-      sinon.assert.notCalled(timeProfilerStub.start);
-      sinon.assert.calledOnce(timeProfilerStub.stopAndCollect);
-
-      timeProfilerStub.start.resetHistory();
-      timeProfilerStub.stopAndCollect.resetHistory();
-
-      assert.deepEqual(timeProfile, stopV2());
-      sinon.assert.notCalled(timeProfilerStub.start);
-      sinon.assert.calledOnce(timeProfilerStub.stopAndCollect);
     });
   });
 
@@ -932,50 +928,6 @@ describe('Time Profiler', () => {
         );
       });
     });
-  });
-
-  describe('Memory comparison', () => {
-    interface WorkerMemoryResult {
-      initial: number;
-      afterTraversal: number;
-      afterHitCount: number;
-    }
-
-    function measureMemoryInWorker(
-      version: 'v1' | 'v2',
-    ): Promise<WorkerMemoryResult> {
-      return new Promise((resolve, reject) => {
-        const child = fork('./out/test/time-memory-worker.js', [], {
-          execArgv: ['--expose-gc'],
-        });
-
-        child.on('message', (result: WorkerMemoryResult) => {
-          resolve(result);
-          child.kill();
-        });
-
-        child.on('error', reject);
-        child.send(version);
-      });
-    }
-
-    it('stopAndCollect should use less memory than stop when profile is large', async function () {
-      if (unsupportedPlatform) {
-        this.skip();
-      }
-
-      const v1 = await measureMemoryInWorker('v1');
-      const v2 = await measureMemoryInWorker('v2');
-
-      console.log('v1 : ', v1.initial, v1.afterTraversal, v1.afterHitCount);
-      console.log('v2 : ', v2.initial, v2.afterTraversal, v2.afterHitCount);
-
-      // V2 creates almost nothing upfront — lazy wrappers vs full eager tree.
-      assert.ok(
-        v2.initial < v1.initial,
-        `V2 initial should be less: V1=${v1.initial}, V2=${v2.initial}`,
-      );
-    }).timeout(120_000);
   });
 
   describe('getNativeThreadId', () => {

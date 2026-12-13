@@ -15,6 +15,8 @@
  */
 
 #include <cstdlib>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +25,7 @@
 #include "nan.h"
 #include "node.h"
 #include "node_version.h"
+#include "profilers/sampling-heap-pruner.hh"
 #include "tap.h"
 #include "v8.h"
 
@@ -69,6 +72,243 @@ void TestBuildAllocationStatsByNodeId(Tap& t) {
   const auto& node2_size100 = stats_by_node_id.at(2).at(100);
   t.equal(node2_size100.alloc_objects, static_cast<uint64_t>(7));
   t.equal(node2_size100.alloc_space_bytes, static_cast<uint64_t>(700));
+
+  // Verify 64-bit byte accumulation does not overflow 32-bit multiplication.
+  constexpr size_t kLargeSize = 1024 * 1024;
+  constexpr unsigned int kLargeCount = 5000;
+  std::vector<v8::AllocationProfile::Sample> large_samples = {
+      MakeAllocationSample(3, kLargeSize, kLargeCount, 5, true),
+  };
+  auto large_stats = dd::BuildAllocationStatsByNodeId(large_samples);
+  const auto& node3 = large_stats.at(3).at(kLargeSize);
+  const uint64_t expected_bytes =
+      static_cast<uint64_t>(kLargeSize) * static_cast<uint64_t>(kLargeCount);
+  t.equal(expected_bytes > std::numeric_limits<uint32_t>::max(), true);
+  t.equal(node3.alloc_space_bytes, expected_bytes);
+  t.equal(node3.inuse_space_bytes, expected_bytes);
+}
+
+void TestBuildAllocationStatsWithWatermark(Tap& t) {
+  // Window 1: start from watermark = 0; exercise live and dead samples.
+  uint64_t watermark = 0;
+  size_t dead_count = 999;
+  std::vector<v8::AllocationProfile::Sample> window1 = {
+      MakeAllocationSample(1, 100, 3, 10, true),   // new + live
+      MakeAllocationSample(1, 100, 2, 12, false),  // new + dead
+      MakeAllocationSample(2, 64, 4, 15, false),   // new + dead only
+  };
+
+  auto stats1 =
+      dd::BuildAllocationStatsByNodeId(window1, &watermark, &dead_count);
+  t.equal(watermark, static_cast<uint64_t>(15));
+  t.equal(stats1.size(), static_cast<size_t>(2));
+  t.equal(stats1.at(1).at(100).alloc_objects, static_cast<uint64_t>(5));
+  t.equal(stats1.at(1).at(100).alloc_space_bytes, static_cast<uint64_t>(500));
+  t.equal(stats1.at(2).at(64).alloc_objects, static_cast<uint64_t>(4));
+  t.equal(stats1.at(2).at(64).alloc_space_bytes, static_cast<uint64_t>(256));
+#if NODE_MAJOR_VERSION >= 26
+  t.equal(dead_count, static_cast<size_t>(2));
+  t.equal(stats1.at(1).at(100).inuse_objects, static_cast<uint64_t>(3));
+  t.equal(stats1.at(1).at(100).inuse_space_bytes, static_cast<uint64_t>(300));
+  t.equal(stats1.at(2).at(64).inuse_objects, static_cast<uint64_t>(0));
+  t.equal(stats1.at(2).at(64).inuse_space_bytes, static_cast<uint64_t>(0));
+#else
+  t.equal(dead_count, static_cast<size_t>(0));
+  t.equal(stats1.at(1).at(100).inuse_objects, static_cast<uint64_t>(5));
+  t.equal(stats1.at(1).at(100).inuse_space_bytes, static_cast<uint64_t>(500));
+#endif
+
+  // Window 2: all 4 (is_live, sample_id > watermark) quadrants + out-of-order.
+  std::vector<v8::AllocationProfile::Sample> window2 = {
+      MakeAllocationSample(1, 100, 3, 10, true),   // old + live -> inuse only
+      MakeAllocationSample(1, 100, 2, 12, false),  // old + dead -> skipped
+      MakeAllocationSample(1, 100, 4, 25, true),   // new + live -> both
+      MakeAllocationSample(1, 100, 5, 20, false),  // new + dead -> alloc only
+      MakeAllocationSample(3, 32, 6, 14, false),   // old + dead -> omitted
+  };
+
+  auto stats2 =
+      dd::BuildAllocationStatsByNodeId(window2, &watermark, &dead_count);
+  t.equal(watermark, static_cast<uint64_t>(25));
+#if NODE_MAJOR_VERSION >= 26
+  t.equal(dead_count, static_cast<size_t>(3));
+  // Node 3 only had an old dead sample, so it must be omitted entirely.
+  t.equal(stats2.size(), static_cast<size_t>(1));
+  t.equal(stats2.count(3), static_cast<size_t>(0));
+  const auto& n1 = stats2.at(1).at(100);
+  t.equal(n1.inuse_objects, static_cast<uint64_t>(7));        // 3 + 4
+  t.equal(n1.inuse_space_bytes, static_cast<uint64_t>(700));  // 7 * 100
+  t.equal(n1.alloc_objects, static_cast<uint64_t>(9));        // 4 + 5
+  t.equal(n1.alloc_space_bytes, static_cast<uint64_t>(900));  // 9 * 100
+#else
+  t.equal(dead_count, static_cast<size_t>(0));
+  t.equal(stats2.size(), static_cast<size_t>(2));
+  const auto& n1 = stats2.at(1).at(100);
+  t.equal(n1.inuse_objects, static_cast<uint64_t>(14));
+  t.equal(n1.alloc_objects, static_cast<uint64_t>(9));
+#endif
+
+  // Window 3: non-regression when all sample_ids <= watermark, including exact
+  // sample_id == watermark with is_live == true, and empty input.
+  std::vector<v8::AllocationProfile::Sample> window3 = {
+      MakeAllocationSample(1, 100, 3, 25, true),  // exact == watermark + live
+      MakeAllocationSample(1, 100, 1, 25, false),
+  };
+  auto stats3 =
+      dd::BuildAllocationStatsByNodeId(window3, &watermark, &dead_count);
+  t.equal(watermark, static_cast<uint64_t>(25));
+#if NODE_MAJOR_VERSION >= 26
+  t.equal(dead_count, static_cast<size_t>(1));
+  t.equal(stats3.at(1).at(100).inuse_objects, static_cast<uint64_t>(3));
+  t.equal(stats3.at(1).at(100).inuse_space_bytes, static_cast<uint64_t>(300));
+  t.equal(stats3.at(1).at(100).alloc_objects, static_cast<uint64_t>(0));
+  t.equal(stats3.at(1).at(100).alloc_space_bytes, static_cast<uint64_t>(0));
+#else
+  t.equal(stats3.at(1).at(100).inuse_objects, static_cast<uint64_t>(4));
+  t.equal(stats3.at(1).at(100).alloc_objects, static_cast<uint64_t>(0));
+#endif
+
+  // 64-bit multiplication: count * size > UINT32_MAX must not overflow.
+  constexpr size_t kLargeSize = 1024 * 1024;
+  constexpr unsigned int kLargeCount = 5000;
+  constexpr uint64_t kExpectedBytes =
+      static_cast<uint64_t>(kLargeCount) * static_cast<uint64_t>(kLargeSize);
+  static_assert(kExpectedBytes > std::numeric_limits<uint32_t>::max(),
+                "Expected 64-bit byte product > UINT32_MAX");
+  std::vector<v8::AllocationProfile::Sample> large_samples = {
+      MakeAllocationSample(9, kLargeSize, kLargeCount, 30, true),
+  };
+  auto stats_large =
+      dd::BuildAllocationStatsByNodeId(large_samples, &watermark, &dead_count);
+  t.equal(watermark, static_cast<uint64_t>(30));
+  t.equal(stats_large.at(9).at(kLargeSize).inuse_space_bytes, kExpectedBytes);
+  t.equal(stats_large.at(9).at(kLargeSize).alloc_space_bytes, kExpectedBytes);
+
+  std::vector<v8::AllocationProfile::Sample> empty;
+  auto stats4 =
+      dd::BuildAllocationStatsByNodeId(empty, &watermark, &dead_count);
+  t.equal(watermark, static_cast<uint64_t>(30));
+  t.equal(dead_count, static_cast<size_t>(0));
+  t.equal(stats4.size(), static_cast<size_t>(0));
+
+  // live_only = true omits dead-only nodes and size buckets from the map.
+  std::vector<v8::AllocationProfile::Sample> mixed = {
+      MakeAllocationSample(1, 100, 3, 1, true),
+      MakeAllocationSample(1, 100, 2, 2, false),
+      MakeAllocationSample(1, 200, 5, 3, false),
+      MakeAllocationSample(2, 64, 4, 4, false),
+  };
+  auto live_only_stats = dd::BuildAllocationStatsByNodeId(
+      mixed, nullptr, nullptr, /*live_only=*/true);
+#if NODE_MAJOR_VERSION >= 26
+  t.equal(live_only_stats.size(), static_cast<size_t>(1));
+  t.equal(live_only_stats.count(2), static_cast<size_t>(0));
+  t.equal(live_only_stats.at(1).size(), static_cast<size_t>(1));
+  t.equal(live_only_stats.at(1).count(200), static_cast<size_t>(0));
+  t.equal(live_only_stats.at(1).at(100).inuse_objects,
+          static_cast<uint64_t>(3));
+  t.equal(live_only_stats.at(1).at(100).inuse_space_bytes,
+          static_cast<uint64_t>(300));
+#else
+  t.equal(live_only_stats.size(), static_cast<size_t>(2));
+#endif
+}
+
+void TestTranslateAllocationStats(Tap& t) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  auto context = isolate->GetCurrentContext();
+
+  auto get_num = [&](v8::Local<v8::Object> obj, const char* key) -> double {
+    auto k = v8::String::NewFromUtf8(isolate, key).ToLocalChecked();
+    return obj->Get(context, k)
+        .ToLocalChecked()
+        ->NumberValue(context)
+        .FromJust();
+  };
+
+  auto null_arr = dd::TranslateAllocationStats(isolate, nullptr);
+  t.equal(null_arr->Length(), static_cast<uint32_t>(0));
+
+  dd::AllocationProfileSizeStatsMap empty_map;
+  auto empty_arr = dd::TranslateAllocationStats(isolate, &empty_map);
+  t.equal(empty_arr->Length(), static_cast<uint32_t>(0));
+
+  // Single-bucket fast path (size() == 1).
+  dd::AllocationProfileSizeStatsMap single_map;
+  single_map[128] = {3, 7, 384, 896};
+  auto single_arr = dd::TranslateAllocationStats(isolate, &single_map);
+  t.equal(single_arr->Length(), static_cast<uint32_t>(1));
+  auto single_obj =
+      single_arr->Get(context, 0).ToLocalChecked().As<v8::Object>();
+  t.equal(get_num(single_obj, "inuseObjects"), 3.0);
+  t.equal(get_num(single_obj, "inuseSpaceBytes"), 384.0);
+  t.equal(get_num(single_obj, "allocObjects"), 7.0);
+  t.equal(get_num(single_obj, "allocSpaceBytes"), 896.0);
+
+  // Multi-bucket ascending sort by size, with explicit AllocationStatKeys.
+  dd::AllocationProfileSizeStatsMap multi_map;
+  multi_map[512] = {3, 30, 1536, 15360};
+  multi_map[32] = {1, 10, 32, 320};
+  multi_map[128] = {2, 20, 256, 2560};
+  const dd::AllocationStatKeys keys(isolate);
+  auto multi_arr = dd::TranslateAllocationStats(isolate, &multi_map, &keys);
+  t.equal(multi_arr->Length(), static_cast<uint32_t>(3));
+
+  auto obj0 = multi_arr->Get(context, 0).ToLocalChecked().As<v8::Object>();
+  auto obj1 = multi_arr->Get(context, 1).ToLocalChecked().As<v8::Object>();
+  auto obj2 = multi_arr->Get(context, 2).ToLocalChecked().As<v8::Object>();
+  t.equal(get_num(obj0, "inuseObjects"), 1.0);
+  t.equal(get_num(obj0, "inuseSpaceBytes"), 32.0);
+  t.equal(get_num(obj1, "inuseObjects"), 2.0);
+  t.equal(get_num(obj1, "inuseSpaceBytes"), 256.0);
+  t.equal(get_num(obj2, "inuseObjects"), 3.0);
+  t.equal(get_num(obj2, "inuseSpaceBytes"), 1536.0);
+}
+
+void TestSamplingHeapPrunerDowngrade(Tap& t) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  auto* hp = isolate->GetHeapProfiler();
+
+  // interval == 0 must not start V8 or activate the pruner.
+  dd::SamplingHeapPruner pruner;
+  pruner.Start(isolate, 0, 64);
+  t.equal(pruner.IsActive(), false);
+  std::unique_ptr<v8::AllocationProfile> no_profile(hp->GetAllocationProfile());
+  t.equal(no_profile.get() == nullptr, true);
+
+#if !defined(_WIN32) && NODE_MAJOR_VERSION == 26
+  // Start -> second Start() is a no-op -> BuildStats with mismatched synthetic
+  // sample count -> detaches and schedules pending downgrade -> Prune()
+  // downgrades V8 to live-only mode.
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), true);
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), true);
+
+  std::vector<v8::AllocationProfile::Sample> synthetic = {
+      MakeAllocationSample(1, 64, 1, 1, true),
+  };
+  auto stats = pruner.BuildStats(synthetic);
+  t.equal(pruner.IsActive(), false);
+  t.equal(stats.at(1).at(64).inuse_objects, static_cast<uint64_t>(1));
+
+  pruner.Prune(isolate);
+  t.equal(pruner.IsActive(), false);
+  std::unique_ptr<v8::AllocationProfile> downgraded_profile(
+      hp->GetAllocationProfile());
+  t.equal(downgraded_profile.get() != nullptr, true);
+  downgraded_profile.reset();
+  pruner.Reset();
+  hp->StopSamplingHeapProfiler();
+
+  // Start() when V8's sampler is already running must leave IsActive() false.
+  t.equal(hp->StartSamplingHeapProfiler(
+              64 * 1024, 32, v8::HeapProfiler::kSamplingNoFlags),
+          true);
+  pruner.Start(isolate, 64 * 1024, 32);
+  t.equal(pruner.IsActive(), false);
+  hp->StopSamplingHeapProfiler();
+#endif
 }
 }  // namespace
 
@@ -87,6 +327,10 @@ NODE_MODULE_INIT(/* exports, module, context */) {
 
   std::unordered_map<std::string, std::function<void(Tap&)>> tests = {
       {"BuildAllocationStatsByNodeId", TestBuildAllocationStatsByNodeId},
+      {"BuildAllocationStatsWithWatermark",
+       TestBuildAllocationStatsWithWatermark},
+      {"TranslateAllocationStats", TestTranslateAllocationStats},
+      {"SamplingHeapPrunerDowngrade", TestSamplingHeapPrunerDowngrade},
   };
 
   if (name.empty()) {

@@ -17,10 +17,14 @@ import * as sinon from 'sinon';
 import * as tmp from 'tmp';
 
 import {
-  NON_JS_THREADS_FUNCTION_NAME,
+  PprofProfileBuilder,
   serializeHeapProfile,
   serializeTimeProfile,
 } from '../src/profile-serializer';
+import {
+  NON_JS_THREADS_FUNCTION_NAME,
+  visitTimeProfile,
+} from '../src/profile-normalizer';
 import {SourceMapper} from '../src/sourcemapper/sourcemapper';
 import {Label, Profile} from 'pprof-format';
 import {
@@ -236,6 +240,75 @@ describe('profile-serializer', () => {
     });
   });
 
+  describe('frame identity', () => {
+    const makeProfile = (children: TimeProfileNode[]): TimeProfile => ({
+      startTime: 0,
+      endTime: 10 * 1000 * 1000,
+      topDownRoot: {
+        name: '(root)',
+        scriptName: 'root',
+        scriptId: 0,
+        lineNumber: 0,
+        columnNumber: 0,
+        hitCount: 0,
+        children,
+      },
+    });
+    const leaf = (props: Partial<TimeProfileNode>): TimeProfileNode => ({
+      name: 'foo',
+      scriptName: 'script.js',
+      scriptId: 1,
+      lineNumber: 1,
+      columnNumber: 1,
+      hitCount: 1,
+      children: [],
+      ...props,
+    });
+
+    it('should keep frames from different original files apart', () => {
+      // One generated script whose two positions map to different original
+      // files, with the same function name and position
+      const sourceMapper = {
+        mappingInfo: (loc: {line: number}) => ({
+          file: loc.line === 1 ? '/app/a.ts' : '/app/b.ts',
+          line: 1,
+          column: 1,
+          name: 'render',
+        }),
+      } as unknown as SourceMapper;
+      const profile = serializeTimeProfile(
+        makeProfile([
+          leaf({scriptId: 42, lineNumber: 1, columnNumber: 5}),
+          leaf({scriptId: 42, lineNumber: 2, columnNumber: 5}),
+        ]),
+        1000,
+        sourceMapper,
+      );
+      const strings = profile.stringTable.strings;
+      assert.deepStrictEqual(
+        profile.function.map(f => strings[Number(f.filename)]).sort(),
+        ['/app/a.ts', '/app/b.ts'],
+      );
+      assert.strictEqual(profile.location.length, 2);
+    });
+
+    it('should keep named and anonymous functions apart', () => {
+      // A function named like an anonymous function's position
+      const profile = serializeTimeProfile(
+        makeProfile([
+          leaf({name: '1:1', lineNumber: 5, columnNumber: 5}),
+          leaf({name: '', lineNumber: 1, columnNumber: 1}),
+        ]),
+        1000,
+      );
+      const strings = profile.stringTable.strings;
+      assert.deepStrictEqual(
+        profile.function.map(f => strings[Number(f.name)]).sort(),
+        ['(anonymous:L#1:C#1)', '1:1'],
+      );
+    });
+  });
+
   describe('label builder', () => {
     it('should accept strings, numbers, and bigints', () => {
       const profileOut = serializeTimeProfile(labelEncodingProfile, 1000);
@@ -245,6 +318,59 @@ describe('profile-serializer', () => {
         new Label({key: st.dedup('someNum'), num: 42}),
         new Label({key: st.dedup('someBigint'), num: 18446744073709551557n}),
       ]);
+    });
+
+    it('shares cached labels without changing label values or order', () => {
+      const values = [42, 42n, 42n, 42, '42', '42'];
+      const zeroValues = ['', 0n, NaN, -0, '', 0];
+      const {topDownRoot} = labelEncodingProfile;
+      const leaf: TimeProfileNode = {
+        ...topDownRoot.children[0],
+        hitCount: values.length,
+        contexts: values.map((value, index) => ({
+          context: {cached: value, zero: zeroValues[index], uncached: 'same'},
+          timestamp: BigInt(index + 1),
+        })),
+      };
+      const profile = serializeTimeProfile(
+        {
+          ...labelEncodingProfile,
+          topDownRoot: {...topDownRoot, children: [leaf]},
+        },
+        1000,
+        undefined,
+        false,
+        undefined,
+        ['cached', 'zero'],
+      );
+      const labels = profile.sample.map(sample => sample.label);
+      const strings = profile.stringTable.strings;
+      assert.deepStrictEqual(
+        labels.map(sample =>
+          sample.map(label => [
+            strings[Number(label.key)],
+            strings[Number(label.str)],
+            label.num,
+          ]),
+        ),
+        values.map(value => [
+          [
+            'cached',
+            typeof value === 'string' ? value : '',
+            typeof value === 'string' ? 0 : value,
+          ],
+          ['zero', '', 0],
+          ['uncached', 'same', 0],
+        ]),
+      );
+      assert.strictEqual(labels[0][0], labels[3][0]);
+      assert.strictEqual(labels[1][0], labels[2][0]);
+      assert.strictEqual(labels[4][0], labels[5][0]);
+      assert.ok(labels.every(sample => sample[1] === labels[0][1]));
+      assert.strictEqual(
+        new Set(labels.map(sample => sample[2])).size,
+        values.length,
+      );
     });
   });
 
@@ -791,6 +917,147 @@ describe('profile-serializer', () => {
         FIRST_CALL_SOURCE_LINE,
         'Column 11 should use GREATEST_LOWER_BOUND to find mapping at column 10',
       );
+    });
+  });
+
+  describe('PprofProfileBuilder', () => {
+    it('builds the same profile as serializeTimeProfile', () => {
+      const sourceMapper = new SourceMapper();
+      sinon.stub(sourceMapper, 'mappingInfo').callsFake(frame => ({
+        ...frame,
+        column: 17,
+        missingMapFile: true,
+      }));
+      const builder = new PprofProfileBuilder({columnNumbers: 'emit'});
+      visitTimeProfile(v8TimeProfile, builder.visitor(), {
+        intervalMicros: 1000,
+        sourceMapper,
+      });
+      const expected = serializeTimeProfile(
+        v8TimeProfile,
+        1000,
+        sourceMapper,
+        false,
+        undefined,
+        [],
+        'emit',
+      );
+      const profile = builder.build();
+      assert.ok(
+        profile.location.some(location =>
+          location.line.some(line => Number(line.column) === 17),
+        ),
+      );
+      assert.deepStrictEqual(profile.encode(), expected.encode());
+    });
+
+    it('can build again after callers change the returned profile arrays', () => {
+      const builder = new PprofProfileBuilder();
+      visitTimeProfile(v8TimeProfile, builder.visitor(), {
+        intervalMicros: 1000,
+      });
+      const profile = builder.build();
+      const expected = profile.encode();
+
+      profile.sample.length = 0;
+      profile.location.length = 0;
+      profile.function.length = 0;
+
+      assert.deepStrictEqual(builder.build().encode(), expected);
+    });
+
+    it('takes samples from a visitor that emits them itself', () => {
+      const builder = new PprofProfileBuilder();
+      const visitor = builder.visitor();
+      const timeline = {type: 'timeline', unit: 'nanoseconds'};
+      visitor.metadata({
+        sampleTypes: [timeline],
+        periodType: timeline,
+        period: 1,
+        timeNanos: 5n,
+      });
+      const stackId = visitor.stack([]);
+      visitor.sample({
+        stackId,
+        values: [7],
+        labels: [
+          ['event', 'gc'],
+          ['end_timestamp_ns', 9n],
+        ],
+        timestamp: 9n,
+      });
+      visitor.end!({hasMissingMapFiles: true});
+      const profile = Profile.decode(builder.build().encode());
+      const strings = profile.stringTable.strings;
+      assert.strictEqual(profile.sample.length, 1);
+      const [sample] = profile.sample;
+      assert.deepStrictEqual(sample.locationId, []);
+      assert.deepStrictEqual(sample.value.map(Number), [7]);
+      assert.deepStrictEqual(
+        sample.label.map(l => [
+          strings[Number(l.key)],
+          l.str ? strings[Number(l.str)] : Number(l.num),
+        ]),
+        [
+          ['event', 'gc'],
+          ['end_timestamp_ns', 9],
+        ],
+      );
+      assert.deepStrictEqual(
+        profile.comment.map(c => strings[Number(c)]),
+        ['dd:has-missing-map-files'],
+      );
+    });
+
+    it('encodes sample timestamps as the label the options name', () => {
+      const builder = new PprofProfileBuilder({
+        timestampLabel: 'end_timestamp_ns',
+      });
+      const visitor = builder.visitor();
+      const wall = {type: 'wall', unit: 'nanoseconds'};
+      visitor.metadata({
+        sampleTypes: [wall],
+        periodType: wall,
+        period: 1,
+        timeNanos: 0n,
+      });
+      const stackId = visitor.stack([]);
+      // Beyond Number.MAX_SAFE_INTEGER, like real epoch nanoseconds
+      const timestamp = 1_700_000_000_123_456_789n;
+      visitor.sample({
+        stackId,
+        values: [10],
+        labels: [['thread name', 'Main Event Loop']],
+        timestamp,
+      });
+      visitor.sample({stackId, values: [20], labels: []});
+      visitor.end!({hasMissingMapFiles: false});
+      const profile = Profile.decode(builder.build().encode());
+      const strings = profile.stringTable.strings;
+      const labels = profile.sample.map(s =>
+        s.label.map(l => [
+          strings[Number(l.key)],
+          l.str ? strings[Number(l.str)] : BigInt(l.num),
+        ]),
+      );
+      assert.deepStrictEqual(labels, [
+        [
+          ['thread name', 'Main Event Loop'],
+          ['end_timestamp_ns', timestamp],
+        ],
+        [],
+      ]);
+    });
+
+    it('takes a single visit', () => {
+      const builder = new PprofProfileBuilder();
+      builder.visitor();
+      assert.throws(() => builder.visitor(), /single profile/);
+    });
+
+    it('is exported from the package', async () => {
+      const pprof = await import('../src');
+      assert.strictEqual(pprof.PprofProfileBuilder, PprofProfileBuilder);
     });
   });
 });

@@ -21,10 +21,8 @@
 //
 // V8's sampling heap profiler can be enabled by anything in the process - here
 // the inspector's HeapProfiler.startSampling, but equally DevTools or another
-// agent. That leaves getAllocationProfile()/mapAllocationProfile() with a live
-// V8 profile but no per-isolate HeapProfilerState, since only
-// startSamplingHeapProfiler() creates one. Both used to dereference that empty
-// shared_ptr.
+// agent. getAllocationProfile() then sees a live V8 profile without
+// HeapProfilerState. Only startSamplingHeapProfiler() creates that state.
 
 import * as inspector from 'inspector';
 
@@ -55,15 +53,10 @@ async function main() {
   }
 
   // pprof never started the heap profiler, so there is no state for this
-  // isolate. Both of these must return rather than crash.
+  // isolate. Reading the profile must still succeed.
   const profile = v8HeapProfiler.getAllocationProfile();
   if (!profile || typeof profile.name !== 'string') {
     throw new Error('getAllocationProfile returned an unusable profile');
-  }
-
-  const mapped = v8HeapProfiler.mapAllocationProfile(node => node.name);
-  if (typeof mapped !== 'string') {
-    throw new Error('mapAllocationProfile did not invoke the callback');
   }
 
   await post(session, 'HeapProfiler.stopSampling');
