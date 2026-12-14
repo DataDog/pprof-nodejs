@@ -44,6 +44,7 @@ class HeapProfileTranslator : ProfileTranslator {
   NODE_FIELDS
   ALLOCATION_FIELDS
 #undef X
+  v8::Local<v8::Integer> zero = NewInteger(0);
 
  public:
   v8::Local<v8::Value> TranslateAllocationProfile(
@@ -62,13 +63,14 @@ class HeapProfileTranslator : ProfileTranslator {
           CreateAllocation(NewNumber(alloc.count), NewNumber(alloc.size)));
     }
 
-    return scope.Escape(CreateNode(node->name,
-                                   node->script_name,
-                                   NewInteger(node->script_id),
-                                   NewInteger(node->line_number),
-                                   NewInteger(node->column_number),
-                                   children,
-                                   allocations));
+    return scope.Escape(CreateNode(
+        node->name,
+        node->script_name,
+        NewInteger(node->script_id),
+        NewInteger(node->line_number),
+        node->column_number == 0 ? zero : NewInteger(node->column_number),
+        children,
+        allocations));
   }
 
   v8::Local<v8::Value> TranslateAllocationProfile(
@@ -108,13 +110,14 @@ class HeapProfileTranslator : ProfileTranslator {
             ? NewArray(0)
             : TranslateAllocationStats(isolate, &node_stats->second, &keys);
 
-    return scope.Escape(CreateNode(node->name,
-                                   node->script_name,
-                                   NewInteger(node->script_id),
-                                   NewInteger(node->line_number),
-                                   NewInteger(node->column_number),
-                                   children,
-                                   allocations));
+    return scope.Escape(CreateNode(
+        node->name,
+        node->script_name,
+        NewInteger(node->script_id),
+        NewInteger(node->line_number),
+        node->column_number == 0 ? zero : NewInteger(node->column_number),
+        children,
+        allocations));
   }
 
   v8::Local<v8::Value> TranslateCppNode(Node* node,
@@ -136,13 +139,14 @@ class HeapProfileTranslator : ProfileTranslator {
                                   NewNumber(alloc.size)));
     }
 
-    return scope.Escape(CreateNode(NewString(node->name.c_str()),
-                                   NewString(node->script_name.c_str()),
-                                   NewInteger(node->script_id),
-                                   NewInteger(node->line_number),
-                                   NewInteger(node->column_number),
-                                   children,
-                                   allocations));
+    return scope.Escape(CreateNode(
+        NewString(node->name.c_str()),
+        NewString(node->script_name.c_str()),
+        NewInteger(node->script_id),
+        NewInteger(node->line_number),
+        node->column_number == 0 ? zero : NewInteger(node->column_number),
+        children,
+        allocations));
   }
 
   v8::Local<v8::Object> CreateNode(v8::Local<v8::String> name,
