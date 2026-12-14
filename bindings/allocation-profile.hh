@@ -66,4 +66,10 @@ v8::Local<v8::Array> TranslateAllocationStats(
     const AllocationProfileSizeStatsMap* allocation_stats,
     const AllocationStatKeys* keys = nullptr);
 
+v8::Local<v8::Object> CreateAllocationObject(
+    v8::Local<v8::Context> context,
+    v8::Isolate* isolate,
+    const AllocationStatKeys& keys,
+    const AllocationProfileNodeStats& stats);
+
 }  // namespace dd

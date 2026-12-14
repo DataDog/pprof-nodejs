@@ -24,7 +24,6 @@
 using namespace v8;
 
 namespace dd {
-namespace {
 Local<Object> CreateAllocationObject(Local<Context> context,
                                      Isolate* isolate,
                                      const AllocationStatKeys& keys,
@@ -48,7 +47,6 @@ Local<Object> CreateAllocationObject(Local<Context> context,
       Number::New(isolate, static_cast<double>(stats.alloc_space_bytes)));
   return alloc_obj;
 }
-}  // namespace
 
 AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
     const std::vector<AllocationProfile::Sample>& samples,
