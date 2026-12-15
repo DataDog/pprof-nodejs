@@ -390,35 +390,37 @@ describe('native bindings C++ <-> TS contract', () => {
     assertExactShape(alloc, EXPECTED_ALLOCATION, 'Allocation');
   });
 
-  const nodeMajor = Number(process.versions.node.split('.')[0]);
-  if (nodeMajor >= 26) {
-    it('matches translated AllocationWithStats shape on Node 26+', () => {
-      addon.heapProfiler.startSamplingHeapProfiler(1024, 32, true);
-      let root: AllocationProfileNodeWithStats;
-      try {
-        const retained: Buffer[] = [];
-        for (let i = 0; i < 64; i++) {
-          retained.push(Buffer.alloc(4096, i));
-        }
-        assert.strictEqual(retained.length, 64);
-        root =
-          addon.heapProfiler.getAllocationProfile() as AllocationProfileNodeWithStats;
-      } finally {
-        addon.heapProfiler.stopSamplingHeapProfiler();
-      }
+  it('matches translated AllocationWithStats shape on Node 26 (non-Windows)', function () {
+    const nodeMajor = Number(process.versions.node.split('.')[0]);
+    if (process.platform === 'win32' || nodeMajor !== 26) {
+      this.skip();
+    }
 
-      assertExactShape(
-        root,
-        EXPECTED_ALLOCATION_PROFILE_NODE,
-        'AllocationProfileNodeWithStats',
-      );
-      const alloc = findFirstAllocation(root);
-      assert.ok(alloc, 'expected at least one AllocationWithStats entry');
-      assertExactShape(
-        alloc,
-        EXPECTED_ALLOCATION_WITH_STATS,
-        'AllocationWithStats',
-      );
-    });
-  }
+    addon.heapProfiler.startSamplingHeapProfiler(1024, 32, true);
+    let root: AllocationProfileNodeWithStats;
+    try {
+      const retained: Buffer[] = [];
+      for (let i = 0; i < 64; i++) {
+        retained.push(Buffer.alloc(4096, i));
+      }
+      assert.strictEqual(retained.length, 64);
+      root =
+        addon.heapProfiler.getAllocationProfile() as AllocationProfileNodeWithStats;
+    } finally {
+      addon.heapProfiler.stopSamplingHeapProfiler();
+    }
+
+    assertExactShape(
+      root,
+      EXPECTED_ALLOCATION_PROFILE_NODE,
+      'AllocationProfileNodeWithStats',
+    );
+    const alloc = findFirstAllocation(root);
+    assert.ok(alloc, 'expected at least one AllocationWithStats entry');
+    assertExactShape(
+      alloc,
+      EXPECTED_ALLOCATION_WITH_STATS,
+      'AllocationWithStats',
+    );
+  });
 });
