@@ -120,32 +120,30 @@ can use more memory.
 ### Resolve source maps on demand
 
 Reuse one `ProfileSourceMapper` for the application directory during a
-profiling run. It reads source maps for scripts in sampled stacks inside that
-directory and skips `node_modules`, `.git`, and symlink entries. It tries the
-script's `sourceMappingURL` first, then a sidecar named for the script (for
-example, `app.js.map`). Use `SourceMapper.loadDirectory()` for discovery by a
-map's `file` field.
+profiling run, and pass it as the `sourceMapper` of `time.stopAndCapture()` or
+`heap.capture()`. Visiting the capture then reads source maps for the scripts
+in its sampled stacks inside that directory, and skips `node_modules`, `.git`,
+and symlink entries. It tries the script's `sourceMappingURL` first, then a
+sidecar named for the script (for example, `app.js.map`). Use
+`SourceMapper.loadDirectory()` for discovery by a map's `file` field.
 
 ```javascript
 const {ProfileSourceMapper, PprofProfileBuilder, time, encode} = require('@datadog/pprof');
 
-const mapper = new ProfileSourceMapper(process.cwd());
+const sourceMapper = new ProfileSourceMapper(process.cwd());
 time.start();
 
 // Call after each sampling interval.
 async function collectWallProfile() {
-  const capture = mapper.prepare(time.stopAndCapture(true));
+  const capture = time.stopAndCapture(true, {sourceMapper});
   const builder = new PprofProfileBuilder();
   await capture.visit(builder.visitor());
   return encode(builder.build());
 }
 ```
 
-Use `heap.capture()` in the same way after starting heap profiling. Call
-`prepare()` with generated frames, before any eager source mapping.
-`prepare()` records labels and metadata synchronously. The returned capture
-can be visited once. If a map cannot be used, the profile keeps the generated
-locations.
+Labels are generated when the capture is visited, after its maps are read. If
+a map cannot be used, the profile keeps the generated locations.
 The mapper caches resolved locations and missing maps within a shared limit.
 Create a new mapper when the application's source maps change.
 The mapper reads files asynchronously and discards embedded source text after

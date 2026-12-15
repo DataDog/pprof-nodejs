@@ -25,7 +25,7 @@ import {
   AllocationProfileNodeWithStats,
   LabelSet,
 } from '../src/v8-types';
-import {collect} from './normalized-profile';
+import {collectCaptured} from './normalized-profile';
 import {execFileSync, fork} from 'child_process';
 import path from 'path';
 import fs from 'fs';
@@ -144,7 +144,7 @@ describe('HeapProfiler', () => {
       });
       const intervalBytes = 1024 * 512;
       heapProfiler.start(intervalBytes, 32);
-      const normalized = collect(heapProfiler.capture());
+      const normalized = await collectCaptured(heapProfiler.capture());
       assert.strictEqual(normalized.period, intervalBytes);
       assert.strictEqual(
         normalized.samples.length,
@@ -176,11 +176,11 @@ describe('HeapProfiler', () => {
         heapUsed: 2048,
         arrayBuffers: 512,
       });
-      const visit = () => {
+      const visit = async () => {
         const values: number[][] = [];
         let period = 0;
         let frames = 0;
-        const result = captured.visit({
+        const result = await captured.visit({
           metadata: metadata => {
             period = metadata.period;
           },
@@ -196,9 +196,9 @@ describe('HeapProfiler', () => {
         return values;
       };
       const expected = heapProfileWithExternal.sample.map(s => s.value);
-      assert.deepStrictEqual(visit(), expected);
+      assert.deepStrictEqual(await visit(), expected);
       // Visiting doesn't change the profile
-      assert.deepStrictEqual(visit(), expected);
+      assert.deepStrictEqual(await visit(), expected);
       sinon.assert.calledOnce(profileStub);
     });
 
@@ -386,7 +386,7 @@ describe('HeapProfiler', () => {
       assert.deepEqual(sampleTypeNames, ['inuse_objects', 'inuse_space']);
     });
 
-    it('should capture allocation profiles with external stats and handle runtime downgrade', () => {
+    it('should capture allocation profiles with external stats and handle runtime downgrade', async () => {
       let prunerActive = true;
       usesInPlacePrunerStub.callsFake(() => prunerActive);
       profileStub = sinon.stub(v8HeapProfiler, 'getAllocationProfile');
@@ -405,7 +405,7 @@ describe('HeapProfiler', () => {
       heapProfiler.start(1024 * 512, 32, true);
 
       const firstCaptured = heapProfiler.capture();
-      const firstVisit = collect(firstCaptured);
+      const firstVisit = await collectCaptured(firstCaptured);
       assert.deepStrictEqual(
         firstVisit.sampleTypes.map(t => t.type),
         ['inuse_objects', 'alloc_objects', 'inuse_space', 'alloc_space'],
@@ -432,7 +432,7 @@ describe('HeapProfiler', () => {
 
       // Second capture sees the downgrade to live-only mode.
       const secondCaptured = heapProfiler.capture();
-      const secondVisit = collect(secondCaptured);
+      const secondVisit = await collectCaptured(secondCaptured);
       assert.deepStrictEqual(
         secondVisit.sampleTypes.map(t => t.type),
         ['inuse_objects', 'inuse_space'],
@@ -441,7 +441,7 @@ describe('HeapProfiler', () => {
       // Re-visiting first capture after stop still produces identical allocation stats.
       heapProfiler.stop();
       assert.deepStrictEqual(
-        collect(firstCaptured).samples.map(s => s.values),
+        (await collectCaptured(firstCaptured)).samples.map(s => s.values),
         firstVisit.samples.map(s => s.values),
       );
     });
@@ -1055,7 +1055,8 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       const assert = require('assert');
       const heap = require(${JSON.stringify(require.resolve('../src/heap-profiler'))});
       const bindings = require(${JSON.stringify(require.resolve('../src/heap-profiler-bindings'))});
-      const {collect} = require(${JSON.stringify(require.resolve('./normalized-profile'))});
+      const {collectCaptured} = require(${JSON.stringify(require.resolve('./normalized-profile'))});
+      (async () => {
 
       const sampleTypes = prof =>
         prof.sampleType.map(st => prof.stringTable.strings[Number(st.type)]);
@@ -1109,7 +1110,7 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       const keep = buildCapturedCache();
       global.gc();
       const captured1 = heap.capture();
-      const visit1 = collect(captured1);
+      const visit1 = await collectCaptured(captured1);
       assert.deepStrictEqual(
         visit1.sampleTypes.map(st => st.type),
         ['inuse_objects', 'alloc_objects', 'inuse_space', 'alloc_space'],
@@ -1118,7 +1119,7 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       assert(cap1Stats.inuse > 4e6, 'expected non-external captured inuse: ' + cap1Stats.inuse);
       assert(cap1Stats.alloc > 4e6, 'expected non-external captured alloc: ' + cap1Stats.alloc);
       assert.deepStrictEqual(
-        collect(captured1).samples.map(s => s.values),
+        (await collectCaptured(captured1)).samples.map(s => s.values),
         visit1.samples.map(s => s.values),
       );
 
@@ -1129,7 +1130,7 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       assert.strictEqual(bindings.usesInPlacePruner(), true);
 
       const captured2 = heap.capture();
-      const cap2Stats = captureStatsFor(collect(captured2), 'buildCapturedCache');
+      const cap2Stats = captureStatsFor(await collectCaptured(captured2), 'buildCapturedCache');
       assert.strictEqual(cap2Stats.inuse, cap1Stats.inuse);
       assert.strictEqual(cap2Stats.alloc, 0);
 
@@ -1169,6 +1170,10 @@ it('should handle zero-sample profiles, start/stop mode switching, raw double-st
       assert.deepStrictEqual(sampleTypes(liveProf), ['inuse_objects', 'inuse_space']);
       assert(keep.length > 0 && sink >= 0);
       heap.stop();
+      })().catch(error => {
+        console.error(error);
+        process.exit(1);
+      });
     `,
     ],
     CHILD_EXEC_OPTIONS,

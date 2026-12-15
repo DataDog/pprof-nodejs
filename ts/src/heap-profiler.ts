@@ -30,8 +30,9 @@ import {
 } from './profile-serializer';
 import {
   CapturedProfile,
+  CaptureOptions,
+  captureHeapProfile,
   HeapProfileNormalizerOptions,
-  visitHeapProfile,
 } from './profile-normalizer';
 import {SourceMapper} from './sourcemapper/sourcemapper';
 import {
@@ -97,7 +98,7 @@ export function profile(
 
 /** Options of a heap profile's normalization, set when it is captured. */
 export type HeapProfileCaptureOptions = Pick<
-  HeapProfileNormalizerOptions,
+  CaptureOptions<HeapProfileNormalizerOptions>,
   'ignoreSamplesPath' | 'sourceMapper' | 'generateLabels'
 >;
 
@@ -113,20 +114,12 @@ export function capture(
 ): CapturedProfile {
   const {root, allocations} = collectProfile();
   const profile = addExternalMemoryNode(root, allocations);
-  const normalizerOptions: HeapProfileNormalizerOptions = {
+  return captureHeapProfile(profile, {
     ...options,
     startTimeNanos: BigInt(Date.now()) * 1_000_000n,
     intervalBytes: heapIntervalBytes,
     allocations,
-  };
-  return {
-    visit: (visitor, sourceMapper) =>
-      visitHeapProfile(
-        profile,
-        visitor,
-        sourceMapper ? {...normalizerOptions, sourceMapper} : normalizerOptions,
-      ),
-  };
+  });
 }
 
 function collectProfile(): {

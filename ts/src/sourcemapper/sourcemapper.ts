@@ -59,6 +59,28 @@ export interface LocationMapper {
   mappingInfo(location: GeneratedLocation): SourceLocation;
 }
 
+/** A generated location in a profile, with the ID of its script. */
+export interface ProfilePosition extends GeneratedLocation {
+  scriptId?: number;
+}
+
+/**
+ * A source mapper that resolves locations asynchronously, ahead of a visit.
+ * A capture given one finds the generated locations of its sampled frames,
+ * resolves them, then normalizes the profile with the returned mapper.
+ */
+export interface DeferredSourceMapper {
+  resolveLocations(
+    positions: readonly ProfilePosition[],
+  ): Promise<LocationMapper>;
+}
+
+export function isDeferredSourceMapper(
+  mapper: LocationMapper | DeferredSourceMapper,
+): mapper is DeferredSourceMapper {
+  return 'resolveLocations' in mapper;
+}
+
 interface DeclaredMap {
   mapDir: string;
   content: string;
@@ -71,11 +93,6 @@ interface MissingMap {
 
 type DeclaredMapResult = DeclaredMap | MissingMap | undefined;
 type RawMap = sourceMap.RawSourceMap | sourceMap.RawIndexMap;
-
-interface ProfilePosition extends SourceLocation {
-  file: string;
-  scriptId?: number;
-}
 
 export interface MapLookupRequest {
   file: string;
@@ -847,13 +864,11 @@ export class OnDemandSourceMapper {
 
   async resolve(
     frames: readonly ProfilePosition[],
-    usedFrames: readonly boolean[],
   ): Promise<Array<SourceLocation | undefined>> {
     const byFile = new Map<string, number[]>();
     const resolved = new Array<SourceLocation | undefined>(frames.length);
     const keys: string[] = [];
     for (let index = 0; index < frames.length; index++) {
-      if (!usedFrames[index]) continue;
       const frame = frames[index];
       if (!isGeneratedLocation(frame) || !path.isAbsolute(frame.file)) continue;
       const key = `${frame.file.length}:${frame.file}:${frame.scriptId}:${frame.line}:${frame.column}:${frame.name?.length}:${frame.name}`;

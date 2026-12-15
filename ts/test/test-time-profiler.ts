@@ -18,11 +18,10 @@ import * as sinon from 'sinon';
 import {isAsyncContextFrameActive} from '../src/async-context-frame';
 import {time, getNativeThreadId} from '../src';
 import * as v8TimeProfiler from '../src/time-profiler-bindings';
-import * as profileNormalizer from '../src/profile-normalizer';
 import * as profileSerializer from '../src/profile-serializer';
 import {OtelProfilesBuilder} from '../src/otel-serializer';
 import {SourceMapper} from '../src/sourcemapper/sourcemapper';
-import {collect} from './normalized-profile';
+import {collectCaptured} from './normalized-profile';
 import {timeProfile, v8TimeProfile} from './profiles-for-tests';
 import {hrtime} from 'process';
 import {Label, Profile} from 'pprof-format';
@@ -432,7 +431,7 @@ describe('Time Profiler', () => {
       time.setContext({});
       await setTimeoutPromise(1);
     }
-    const profile = collect(
+    const profile = await collectCaptured(
       time.stopAndCapture(false, {samplePerContext: true}),
     );
     const timestamps = profile.samples
@@ -569,9 +568,9 @@ describe('Time Profiler', () => {
       sinon.assert.calledOnce(timeProfilerStub.stop);
     });
 
-    it('should capture a profile matching the serialized one', () => {
+    it('should capture a profile matching the serialized one', async () => {
       time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
-      const normalized = collect(time.stopAndCapture(false));
+      const normalized = await collectCaptured(time.stopAndCapture(false));
       assert.ok(!time.isStarted());
       assert.strictEqual(normalized.samples.length, timeProfile.sample.length);
       assert.strictEqual(normalized.frames.length, timeProfile.location.length);
@@ -582,7 +581,7 @@ describe('Time Profiler', () => {
       );
     });
 
-    it('should have stopped when a captured profile is visited', () => {
+    it('should have stopped when a captured profile is visited', async () => {
       const throwing = {
         metadata: () => {
           throw new Error('boom');
@@ -594,51 +593,43 @@ describe('Time Profiler', () => {
       time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
       const stopped = time.stopAndCapture(false);
       assert.ok(!time.isStarted(), 'stopped by the capture');
-      assert.throws(() => stopped.visit(throwing), /boom/);
+      await assert.rejects(stopped.visit(throwing), /boom/);
       time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
       const restarted = time.stopAndCapture(true);
-      assert.throws(() => restarted.visit(throwing), /boom/);
+      await assert.rejects(restarted.visit(throwing), /boom/);
       assert.ok(time.isStarted(), 'still running after a restart');
-      time.stopAndCapture(false).visit(new OtelProfilesBuilder().visitor());
+      await time
+        .stopAndCapture(false)
+        .visit(new OtelProfilesBuilder().visitor());
       assert.ok(!time.isStarted());
     });
 
-    it('should visit a captured profile with the source mapper of the capture', () => {
+    it('should visit a captured profile with the source mapper of the capture', async () => {
       // A stop without restart clears the source mapper, so the capture has
       // to keep it for the visit
-      const sourceMapper = {} as unknown as SourceMapper;
-      const visitStub = sinon
-        .stub(profileNormalizer, 'visitTimeProfile')
-        .returns({hasMissingMapFiles: false});
-      try {
-        time.start({
-          intervalMicros: PROFILE_OPTIONS.intervalMicros,
-          sourceMapper,
-        });
-        const captured = time.stopAndCapture(false);
-        sinon.assert.notCalled(visitStub);
-        captured.visit(new OtelProfilesBuilder().visitor());
-        sinon.assert.calledOnce(visitStub);
-        assert.strictEqual(
-          visitStub.firstCall.args[2].sourceMapper,
-          sourceMapper,
-        );
-      } finally {
-        visitStub.restore();
-      }
+      const mappingInfo = sinon.spy((location: unknown) => location);
+      const sourceMapper = {mappingInfo} as unknown as SourceMapper;
+      time.start({
+        intervalMicros: PROFILE_OPTIONS.intervalMicros,
+        sourceMapper,
+      });
+      const captured = time.stopAndCapture(false);
+      sinon.assert.notCalled(mappingInfo);
+      await captured.visit(new OtelProfilesBuilder().visitor());
+      sinon.assert.called(mappingInfo);
     });
 
-    it('should capture profiles to visit into a builder', () => {
+    it('should capture profiles to visit into a builder', async () => {
       time.start({intervalMicros: PROFILE_OPTIONS.intervalMicros});
       timeProfilerStub.stop.resetHistory();
       const builder = new OtelProfilesBuilder();
       const captured = time.stopAndCapture(true);
       sinon.assert.calledOnce(timeProfilerStub.stop);
       assert.ok(time.isStarted(), 'still running after a restart');
-      assert.deepStrictEqual(captured.visit(builder.visitor()), {
+      assert.deepStrictEqual(await captured.visit(builder.visitor()), {
         hasMissingMapFiles: false,
       });
-      time.stopAndCapture(false).visit(builder.visitor());
+      await time.stopAndCapture(false).visit(builder.visitor());
       assert.ok(!time.isStarted());
 
       const request = builder.build();
