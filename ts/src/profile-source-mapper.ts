@@ -17,14 +17,12 @@
 import {
   CapturedProfile,
   Frame,
-  mappedFrameKey,
-  NormalizedSample,
-  ProfileMetadata,
   ProfileVisitor,
   VisitResult,
 } from './profile-normalizer';
 import {
-  isGeneratedLocation,
+  GeneratedLocation,
+  LocationMapper,
   OnDemandSourceMapper,
   SourceLocation,
 } from './sourcemapper/sourcemapper';
@@ -34,8 +32,6 @@ export interface SourceMappedProfile {
   /** Resolves and visits this capture once. */
   visit(visitor: ProfileVisitor): Promise<VisitResult>;
 }
-
-type Event = {frame: number} | {stack: number[]} | {sample: NormalizedSample};
 
 /**
  * Resolves maps on demand for captures from one profiling run. The search
@@ -51,40 +47,14 @@ export class ProfileSourceMapper {
 
   /**
    * Stage a capture from `time.stopAndCapture()` or `heap.capture()` with
-   * generated locations. Sample labels and metadata are read synchronously.
-   * The returned visit reads maps asynchronously and falls back to generated
-   * locations if a map cannot be used.
+   * generated locations. The returned visit visits the capture twice: first
+   * to find the generated locations of its sampled frames, then, once it read
+   * their maps asynchronously, to pass the profile to the visitor with the
+   * resolved locations. Labels are generated on both visits, and the second
+   * visit's labels are the ones in the output. Locations whose map cannot be
+   * used stay generated.
    */
   prepare(profile: CapturedProfile): SourceMappedProfile {
-    let metadata: ProfileMetadata | undefined;
-    let stackCount = 0;
-    const frames: Frame[] = [];
-    const usedFrames: boolean[] = [];
-    const events: Event[] = [];
-    profile.visit({
-      metadata(info) {
-        metadata = info;
-      },
-      frame(frame) {
-        const index = frames.length;
-        frames.push(frame);
-        events.push({frame: index});
-        return index;
-      },
-      stack(stack) {
-        for (const frame of stack) usedFrames[frame] = true;
-        events.push({stack});
-        return stackCount++;
-      },
-      sample(sample) {
-        events.push({sample});
-      },
-    });
-    if (metadata === undefined) {
-      throw new Error('The capture did not provide profile metadata');
-    }
-
-    const snapshot = metadata;
     const mapper = this.#mapper;
     let visited = false;
     return {
@@ -93,97 +63,67 @@ export class ProfileSourceMapper {
           throw new Error('A source-mapped capture can only be visited once');
         }
         visited = true;
-        try {
-          const resolved = await mapper.resolve(frames, usedFrames);
-          visitor.metadata(snapshot);
-          return visitResolved(visitor, frames, resolved, events);
-        } finally {
-          frames.length = 0;
-          usedFrames.length = 0;
-          events.length = 0;
-        }
+        const frames = collectSampledFrames(profile);
+        const resolved = await mapper.resolve(frames.frames, frames.used);
+        return profile.visit(
+          visitor,
+          new ResolvedLocations(frames.frames, resolved),
+        );
       },
     };
   }
 }
 
-function visitResolved(
-  visitor: ProfileVisitor,
-  frames: Frame[],
-  resolved: Array<SourceLocation | undefined>,
-  events: Event[],
-): VisitResult {
-  const framesByIdentity = new Map<string, number>();
-  const frameIndices = new Array<number>(frames.length);
-  const frameIds = new Array<number>(frames.length);
-  const stackIds: number[] = [];
-  let hasMissingMapFiles = false;
-  let mergedFrames = false;
+/**
+ * Visits the capture only for its frames, and which of them sampled stacks
+ * use. The normalizer delivers each distinct generated position once.
+ */
+function collectSampledFrames(profile: CapturedProfile): {
+  frames: Frame[];
+  used: boolean[];
+} {
+  const frames: Frame[] = [];
+  const used: boolean[] = [];
+  profile.visit({
+    metadata() {},
+    frame(frame) {
+      return frames.push(frame) - 1;
+    },
+    stack(stack) {
+      for (const frame of stack) used[frame] = true;
+      return 0;
+    },
+    sample() {},
+  });
+  return {frames, used};
+}
 
-  for (let index = 0; index < frames.length; index++) {
-    const raw = frames[index];
-    const loc = resolved[index];
-    const frame =
-      loc === undefined || loc === raw
-        ? raw
-        : {
-            name: loc.name,
-            file: loc.file || '',
-            line: loc.line,
-            column: loc.column,
-            scriptId: raw.scriptId,
-            missingMapFile: loc.missingMapFile === true,
-          };
-    if (frame.missingMapFile) hasMissingMapFiles = true;
-    const key = isGeneratedLocation(raw)
-      ? mappedFrameKey(frame.scriptId, frame, frame.file)
-      : undefined;
-    const representative =
-      key === undefined ? undefined : framesByIdentity.get(key);
-    if (representative !== undefined) {
-      frameIndices[index] = representative;
-      mergedFrames = true;
-    } else {
-      frames[index] = frame;
-      frameIndices[index] = index;
-      if (key !== undefined) framesByIdentity.set(key, index);
+/**
+ * The locations resolved for a capture's frames, as the source mapper of its
+ * second visit. A frame is looked up by its generated position; the
+ * normalizer then deduplicates frames that resolve to the same location, as
+ * it does with an eager {@link SourceMapper}.
+ */
+class ResolvedLocations implements LocationMapper {
+  readonly #locations = new Map<string, SourceLocation>();
+
+  constructor(
+    frames: readonly Frame[],
+    resolved: ReadonlyArray<SourceLocation | undefined>,
+  ) {
+    for (let index = 0; index < frames.length; index++) {
+      const location = resolved[index];
+      if (location !== undefined) {
+        this.#locations.set(positionKey(frames[index]), location);
+      }
     }
   }
 
-  // Distinct input stacks can only converge when source mapping merges frames.
-  const stacksByIdentity = mergedFrames ? new Map<string, number>() : undefined;
-  for (const event of events) {
-    if ('frame' in event) {
-      const index = event.frame;
-      if (frameIndices[index] === index) {
-        frameIds[index] = visitor.frame(frames[index]);
-      }
-    } else if ('stack' in event) {
-      const stack = event.stack;
-      let key: string | undefined;
-      let id: number | undefined;
-      if (stacksByIdentity !== undefined) {
-        for (let index = 0; index < stack.length; index++) {
-          stack[index] = frameIndices[stack[index]];
-        }
-        key = stack.join(',');
-        id = stacksByIdentity.get(key);
-      }
-      if (id === undefined) {
-        for (let index = 0; index < stack.length; index++) {
-          stack[index] = frameIds[stack[index]];
-        }
-        id = visitor.stack(stack);
-        if (key !== undefined) stacksByIdentity!.set(key, id);
-      }
-      stackIds.push(id);
-    } else {
-      event.sample.stackId = stackIds[event.sample.stackId];
-      visitor.sample(event.sample);
-    }
+  mappingInfo(location: GeneratedLocation): SourceLocation {
+    return this.#locations.get(positionKey(location)) ?? location;
   }
+}
 
-  const result = {hasMissingMapFiles};
-  visitor.end?.(result);
-  return result;
+function positionKey({file, line, column, name}: SourceLocation): string {
+  return `${file?.length}:${file}:${line}:${column}:${name}`;
 }

@@ -120,7 +120,12 @@ export function capture(
     allocations,
   };
   return {
-    visit: visitor => visitHeapProfile(profile, visitor, normalizerOptions),
+    visit: (visitor, sourceMapper) =>
+      visitHeapProfile(
+        profile,
+        visitor,
+        sourceMapper ? {...normalizerOptions, sourceMapper} : normalizerOptions,
+      ),
   };
 }
 

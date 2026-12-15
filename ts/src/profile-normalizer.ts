@@ -30,8 +30,8 @@ import {fileURLToPath} from 'node:url';
 
 import {
   isGeneratedLocation,
+  LocationMapper,
   SourceLocation,
-  SourceMapper,
 } from './sourcemapper/sourcemapper';
 import {
   Allocation,
@@ -155,13 +155,19 @@ export interface VisitResult {
  * the profile, so it can be visited more than once.
  */
 export interface CapturedProfile {
-  visit(visitor: ProfileVisitor): VisitResult;
+  /**
+   * @param sourceMapper - if given, used instead of the source mapper the
+   * profile was captured with. A `ProfileSourceMapper` visits a capture twice:
+   * once to find its frames, then, once it resolved their locations, with a
+   * mapper that looks them up.
+   */
+  visit(visitor: ProfileVisitor, sourceMapper?: LocationMapper): VisitResult;
 }
 
 export interface TimeProfileNormalizerOptions {
   /** Average time in microseconds between samples, as requested. */
   intervalMicros: number;
-  sourceMapper?: SourceMapper;
+  sourceMapper?: LocationMapper;
   /**
    * Recompute the sampling interval from the profile duration and total hit
    * count, bounded to [intervalMicros, 2 * intervalMicros].
@@ -185,7 +191,7 @@ export interface HeapProfileNormalizerOptions {
   /** Bytes allocated between samples. */
   intervalBytes: number;
   ignoreSamplesPath?: string;
-  sourceMapper?: SourceMapper;
+  sourceMapper?: LocationMapper;
   generateLabels?: GenerateAllocationLabelsFunction;
   /** Root was collected in allocation mode (nodes carry allocation stats). */
   allocations?: boolean;
@@ -211,14 +217,6 @@ type EmitSamples<T extends ProfileNode> = (node: T, emit: EmitSample) => void;
 interface Entry<T extends ProfileNode> {
   node: T;
   parentStack: number;
-}
-
-export function mappedFrameKey(
-  scriptId: number | undefined,
-  loc: SourceLocation,
-  file: string,
-): string {
-  return `${scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`;
 }
 
 /**
@@ -279,7 +277,7 @@ function visitTree<T extends ProfileNode>(
   visitor: ProfileVisitor,
   emitSamples: EmitSamples<T>,
   ignoreSamplesPath?: string,
-  sourceMapper?: SourceMapper,
+  sourceMapper?: LocationMapper,
 ): VisitResult {
   // Frames, by internal frame index: the visitor's frame ID. Indexed by the
   // raw position (before source mapping), so a repeated position skips
@@ -430,7 +428,7 @@ function visitTree<T extends ProfileNode>(
     // resolved file is part of that: after source mapping, one script can map
     // to several original files. The file's length makes the key unambiguous.
     const keyStr = mapped
-      ? mappedFrameKey(node.scriptId, loc, file)
+      ? `${node.scriptId}:${loc.line}:${loc.column}:${loc.missingMapFile ? 1 : 0}:${file.length}:${file}:${loc.name}`
       : undefined;
     let index =
       keyStr === undefined ? undefined : frameIndexByIdentity.get(keyStr);

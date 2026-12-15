@@ -70,8 +70,12 @@ function capture(
     },
   };
   return {
-    visit: visitor =>
-      visitTimeProfile(profile, visitor, {intervalMicros: 1_000, ...options}),
+    visit: (visitor, sourceMapper) =>
+      visitTimeProfile(profile, visitor, {
+        intervalMicros: 1_000,
+        ...options,
+        ...(sourceMapper && {sourceMapper}),
+      }),
   };
 }
 
@@ -133,7 +137,7 @@ describe('ProfileSourceMapper', () => {
     );
   }
 
-  it('snapshots labels before reading the sampled annotated maps', async () => {
+  it('generates labels when visited, after reading the sampled annotated maps', async () => {
     const file = write('bundle.cjs', '//# sourceMappingURL=bundle.cjs.map\n');
     write('bundle.cjs.map', map('bundle.ts'));
     write('unrelated.js.map', 'invalid JSON');
@@ -168,9 +172,9 @@ describe('ProfileSourceMapper', () => {
       hasMissingMapFiles: false,
     });
     const strings = builder.build().stringTable.strings;
-    assert.ok(strings.includes('at capture'));
+    assert.ok(strings.includes('after capture'));
     assert.ok(strings.includes(path.join(root, 'bundle.ts')));
-    assert.ok(!strings.includes('after capture'));
+    assert.ok(!strings.includes('at capture'));
     assert.equal(directoryReads.callCount, 0);
     assert.equal(scriptReads.callCount, 1);
     const repeat = await buildMappedProfile(

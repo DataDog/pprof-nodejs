@@ -239,7 +239,14 @@ export function stopAndCapture(
       recomputeSamplingInterval: true,
     };
     return {
-      visit: visitor => visitTimeProfile(profile, visitor, normalizerOptions),
+      visit: (visitor, sourceMapper) =>
+        visitTimeProfile(
+          profile,
+          visitor,
+          sourceMapper
+            ? {...normalizerOptions, sourceMapper}
+            : normalizerOptions,
+        ),
     };
   });
 }

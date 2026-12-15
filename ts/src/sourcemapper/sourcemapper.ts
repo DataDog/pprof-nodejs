@@ -49,6 +49,16 @@ export interface SourceLocation {
   missingMapFile?: boolean;
 }
 
+/**
+ * Synchronously maps a generated location to its original location. This is
+ * what profile normalization needs from a source mapper; {@link SourceMapper}
+ * implements it, and so does the table of locations that a
+ * `ProfileSourceMapper` resolves ahead of a visit.
+ */
+export interface LocationMapper {
+  mappingInfo(location: GeneratedLocation): SourceLocation;
+}
+
 interface DeclaredMap {
   mapDir: string;
   content: string;
