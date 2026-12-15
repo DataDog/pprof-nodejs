@@ -310,6 +310,46 @@ static ActiveProfilers g_profilers;
 
 namespace {
 
+// V8 11.6 through 12.6 (Node.js 21 and 22) can deadlock when a CPU profiler
+// starts: https://issues.chromium.org/issues/41497149. Starting it sends every
+// compiled function to the profiler while holding the isolate's code event
+// dispatcher lock. Computing a function's line numbers can allocate, and so
+// start a GC, and the GC takes the same, non-recursive lock to check whether
+// it may compact code space. V8 12.7 made the lock recursive. The check only
+// takes the lock when code space compaction is enabled, so this disables it
+// while the profiler starts. V8 flags are process-wide, so it counts the
+// threads that are starting a profiler, and enables compaction again when the
+// last one is done. Node.js and Electron don't freeze V8 flags after
+// initialization, which setting them at runtime needs.
+#if (V8_MAJOR_VERSION == 11 && V8_MINOR_VERSION >= 6) || \
+    (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 7)
+class CodeSpaceCompactionPause {
+ public:
+  CodeSpaceCompactionPause() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (count_++ == 0) {
+      v8::V8::SetFlagsFromString("--no-compact-code-space");
+    }
+  }
+
+  ~CodeSpaceCompactionPause() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--count_ == 0) {
+      v8::V8::SetFlagsFromString("--compact-code-space");
+    }
+  }
+
+  CodeSpaceCompactionPause(const CodeSpaceCompactionPause&) = delete;
+  CodeSpaceCompactionPause& operator=(const CodeSpaceCompactionPause&) = delete;
+
+ private:
+  static inline std::mutex mutex_;
+  static inline int count_ = 0;
+};
+#else
+class CodeSpaceCompactionPause {};
+#endif
+
 #if DD_WALL_USE_SIGPROF
 class SignalHandler {
  public:
@@ -941,7 +981,15 @@ Result WallProfiler::StartImpl() {
     isolate->AddGCEpilogueCallback(&GCEpilogueCallback, this);
   }
 
-  if (auto res = StartInternal(); !res.success) {
+  Result res;
+  {
+    // Only the first profile a v8::CpuProfiler starts sends it the compiled
+    // functions; a restart starts the next profile while the previous one is
+    // still running.
+    CodeSpaceCompactionPause pause;
+    res = StartInternal();
+  }
+  if (!res.success) {
     // StartInternal may have left v8 cpu profiling running and (if
     // CreateV8CpuProfiler succeeded) we hold a cpuProfiler_, a g_profilers
     // entry, and possibly GC pro/epilogue callbacks. Tear them all down so
