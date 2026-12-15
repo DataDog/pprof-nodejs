@@ -14,15 +14,15 @@
  * limitations under the License.
  */
 
-import * as path from 'path';
-
+import {loadNativeBindings, NearHeapLimitCallback} from './native-bindings';
 import {
   AllocationProfileNode,
   AllocationProfileNodeWithStats,
 } from './v8-types';
 
-const findBinding = require('node-gyp-build');
-const profiler = findBinding(path.join(__dirname, '..', '..'));
+export {NearHeapLimitCallback};
+
+const {heapProfiler} = loadNativeBindings();
 
 // Wrappers around native heap profiler functions.
 
@@ -31,7 +31,7 @@ export function startSamplingHeapProfiler(
   heapStackDepth: number,
   allocations = false,
 ) {
-  profiler.heapProfiler.startSamplingHeapProfiler(
+  heapProfiler.startSamplingHeapProfiler(
     heapIntervalBytes,
     heapStackDepth,
     allocations,
@@ -39,34 +39,30 @@ export function startSamplingHeapProfiler(
 }
 
 export function stopSamplingHeapProfiler() {
-  profiler.heapProfiler.stopSamplingHeapProfiler();
+  heapProfiler.stopSamplingHeapProfiler();
 }
 
 export function getAllocationProfile():
   | AllocationProfileNode
   | AllocationProfileNodeWithStats {
-  return profiler.heapProfiler.getAllocationProfile();
+  return heapProfiler.getAllocationProfile();
 }
 
 export function usesInPlacePruner(): boolean {
-  return Boolean(profiler.heapProfiler.usesInPlacePruner());
+  return heapProfiler.usesInPlacePruner();
 }
-
-export type NearHeapLimitCallback = (
-  profile: AllocationProfileNode | AllocationProfileNodeWithStats,
-) => void;
 
 export function monitorOutOfMemory(
   heapLimitExtensionSize: number,
   maxHeapLimitExtensionCount: number,
   dumpHeapProfileOnSdterr: boolean,
-  exportCommand: Array<string> | undefined,
+  exportCommand: Array<string>,
   callback: NearHeapLimitCallback | undefined,
   callbackMode: number,
   isMainThread: boolean,
   automaticHeapLimitExtension: boolean,
 ) {
-  profiler.heapProfiler.monitorOutOfMemory(
+  heapProfiler.monitorOutOfMemory(
     heapLimitExtensionSize,
     maxHeapLimitExtensionCount,
     dumpHeapProfileOnSdterr,

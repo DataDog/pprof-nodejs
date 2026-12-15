@@ -15,23 +15,8 @@
  */
 
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {join} from 'path';
 
-interface Addon {
-  cpedMapContains(key: unknown, value: unknown): boolean;
-}
-
-let addon: Addon | undefined;
-
-// Required lazily so importing this module doesn't force the addon to load;
-// memoized by isAsyncContextFrameActive, so this runs at most once per thread.
-function bindings(): Addon {
-  if (!addon) {
-    const findBinding = require('node-gyp-build');
-    addon = findBinding(join(__dirname, '..', '..')) as Addon;
-  }
-  return addon;
-}
+import {loadNativeBindings} from './native-bindings';
 
 let active: boolean | undefined;
 
@@ -81,7 +66,7 @@ export function isAsyncContextFrameActive(): boolean {
     const sentinel = {};
     let bound = false;
     probe.run(sentinel, () => {
-      bound = bindings().cpedMapContains(probe, sentinel);
+      bound = loadNativeBindings().cpedMapContains(probe, sentinel);
     });
     probe.disable();
     active = bound;

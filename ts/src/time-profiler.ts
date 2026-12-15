@@ -120,7 +120,7 @@ export interface TimeProfilerOptions {
   columnNumbers?: ColumnNumbers;
 }
 
-const DEFAULT_OPTIONS: TimeProfilerOptions = {
+const DEFAULT_OPTIONS = {
   durationMillis: DEFAULT_DURATION_MILLIS,
   intervalMicros: DEFAULT_INTERVAL_MICROS,
   lineNumbers: false,
@@ -130,36 +130,40 @@ const DEFAULT_OPTIONS: TimeProfilerOptions = {
   collectAsyncId: false,
   useCPED: false,
   columnNumbers: DEFAULT_COLUMN_NUMBERS,
-};
+} satisfies Required<Omit<TimeProfilerOptions, 'sourceMapper'>>;
 
 export async function profile(
   options: TimeProfilerOptions = {},
 ): Promise<Profile> {
-  options = {...DEFAULT_OPTIONS, ...options};
-  start(options);
-  await setTimeout(options.durationMillis!);
+  const resolvedOptions = {...DEFAULT_OPTIONS, ...options};
+  start(resolvedOptions);
+  await setTimeout(resolvedOptions.durationMillis);
   return stop();
 }
 
 // Temporarily retained for backwards compatibility with older tracer
 export function start(options: TimeProfilerOptions = {}) {
-  options = {...DEFAULT_OPTIONS, ...options};
+  const resolvedOptions = {...DEFAULT_OPTIONS, ...options};
   if (gProfiler) {
     throw new Error('Wall profiler is already started');
   }
 
-  const store = options.useCPED === true ? new AsyncLocalStorage() : undefined;
-  gProfiler = new TimeProfiler({...options, CPEDKey: store, isMainThread});
-  gSourceMapper = options.sourceMapper;
-  gIntervalMicros = options.intervalMicros!;
-  gColumnNumbers = options.columnNumbers ?? DEFAULT_COLUMN_NUMBERS;
+  const store = resolvedOptions.useCPED ? new AsyncLocalStorage() : undefined;
+  gProfiler = new TimeProfiler({
+    ...resolvedOptions,
+    CPEDKey: store,
+    isMainThread,
+  });
+  gSourceMapper = resolvedOptions.sourceMapper;
+  gIntervalMicros = resolvedOptions.intervalMicros;
+  gColumnNumbers = resolvedOptions.columnNumbers ?? DEFAULT_COLUMN_NUMBERS;
   gV8ProfilerStuckEventLoopDetected = 0;
 
   gProfiler.start();
   gStore = store;
 
   // If contexts are enabled without using CPED, set an initial empty context
-  if (options.withContexts && !options.useCPED) {
+  if (resolvedOptions.withContexts && !resolvedOptions.useCPED) {
     setContext({});
   }
 }
@@ -282,7 +286,7 @@ export function getMetrics(): TimeProfilerMetrics {
   if (!gProfiler) {
     throw new Error('Wall profiler is not started');
   }
-  return gProfiler.metrics as TimeProfilerMetrics;
+  return gProfiler.metrics;
 }
 
 export function isStarted() {

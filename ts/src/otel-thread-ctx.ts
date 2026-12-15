@@ -32,13 +32,13 @@
 //
 // Linux only; on other platforms the exported functions degrade to no-ops.
 
-import {join} from 'path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 
 import {
   asyncContextFrameHint,
   isAsyncContextFrameActive,
 } from './async-context-frame';
+import {loadNativeBindings} from './native-bindings';
 
 /**
  * OTEP-4719 process-context attributes corresponding to a particular
@@ -134,13 +134,6 @@ export interface ThreadContextCtor {
   readonly prototype: ThreadContext;
 }
 
-interface Addon {
-  threadContext: ThreadContextCtor;
-  otelThreadCtxStoreAls(als: AsyncLocalStorage<ThreadContext>): void;
-  otelThreadCtxGetStoredAlsHash(): number;
-  otelThreadCtxRecordSlotOffsetHolds: boolean;
-}
-
 const SCHEMA_VERSION = 'nodejs_v1_dev';
 
 // Why this process can't honor the schema, if it can't. Only meaningful on
@@ -167,10 +160,9 @@ export let clearContext: () => void;
 export let _currentRecordBytes: () => Uint8Array | undefined = () => undefined;
 
 if (process.platform === 'linux') {
-  const findBinding = require('node-gyp-build');
-  const addon: Addon = findBinding(join(__dirname, '..', '..'));
+  const addon = loadNativeBindings();
 
-  ThreadContext = addon.threadContext;
+  ThreadContext = addon.threadContext as ThreadContextCtor;
 
   whyUnpublishable = () => {
     if (!isAsyncContextFrameActive()) {
