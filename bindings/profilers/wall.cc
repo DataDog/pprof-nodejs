@@ -687,6 +687,10 @@ WallProfiler::WallProfiler(std::chrono::microseconds samplingPeriod,
 #endif
 
   if (withContexts_) {
+    // PushContext can't grow the buffer, so samples past its capacity get no
+    // context. Twice the samples a profile period is expected to have keeps
+    // their contexts when the capture comes late, e.g. after the event loop
+    // was blocked. Every capture swaps in a new buffer of the same capacity.
     contexts_.reserve(duration * 2 / samplingPeriod);
   }
 
@@ -1546,7 +1550,8 @@ void WallProfiler::PushContext(int64_t time_from,
                                Isolate* isolate) {
   // Be careful this is called in a signal handler context therefore all
   // operations must be async signal safe (in particular no allocations).
-  // Our ring buffer avoids allocations.
+  // Below the capacity reserved up front, push_back doesn't allocate; samples
+  // beyond it get no context.
   if (contexts_.size() < contexts_.capacity()) {
     contexts_.push_back({GetContextPtrSignalSafe(isolate),
                          time_from,
