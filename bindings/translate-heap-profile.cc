@@ -18,10 +18,17 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include <nan.h>
+#include "per-isolate-data.hh"
 #include "profile-translator.hh"
+
+#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
+#error                                                                         \
+    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
+#endif
 
 namespace dd {
 
@@ -40,10 +47,26 @@ class HeapProfileTranslator : ProfileTranslator {
   X(sizeBytes)                                                                 \
   X(count)
 
-#define X(name) v8::Local<v8::String> str_##name = NewString(#name);
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+#define X(name) #name,
+  static constexpr std::string_view kNodeFieldNames[] = {NODE_FIELDS};
+  static constexpr std::string_view kAllocationFieldNames[] = {
+      ALLOCATION_FIELDS};
+#undef X
+  v8::Local<v8::DictionaryTemplate> nodeTemplate =
+      PerIsolateData::For(isolate)->GetDictionaryTemplate(
+          isolate, DictionaryTemplateId::kHeapProfileNode, kNodeFieldNames);
+  v8::Local<v8::DictionaryTemplate> allocationTemplate =
+      PerIsolateData::For(isolate)->GetDictionaryTemplate(
+          isolate,
+          DictionaryTemplateId::kHeapAllocation,
+          kAllocationFieldNames);
+#else
+#define X(name) v8::Local<v8::String> str_##name = NewInternalizedString(#name);
   NODE_FIELDS
   ALLOCATION_FIELDS
 #undef X
+#endif
   v8::Local<v8::Integer> zero = NewInteger(0);
 
  public:
@@ -156,22 +179,36 @@ class HeapProfileTranslator : ProfileTranslator {
                                    v8::Local<v8::Integer> columnNumber,
                                    v8::Local<v8::Array> children,
                                    v8::Local<v8::Array> allocations) {
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+#define X(name) name,
+    v8::MaybeLocal<v8::Value> values[] = {NODE_FIELDS};
+#undef X
+    return nodeTemplate->NewInstance(context, values);
+#else
     v8::Local<v8::Object> js_node = NewObject();
 #define X(name) Set(js_node, str_##name, name);
     NODE_FIELDS
 #undef X
-#undef NODE_FIELDS
     return js_node;
+#endif
+#undef NODE_FIELDS
   }
 
   v8::Local<v8::Object> CreateAllocation(v8::Local<v8::Number> count,
                                          v8::Local<v8::Number> sizeBytes) {
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+#define X(name) name,
+    v8::MaybeLocal<v8::Value> values[] = {ALLOCATION_FIELDS};
+#undef X
+    return allocationTemplate->NewInstance(context, values);
+#else
     v8::Local<v8::Object> js_alloc = NewObject();
 #define X(name) Set(js_alloc, str_##name, name);
     ALLOCATION_FIELDS
 #undef X
-#undef ALLOCATION_FIELDS
     return js_alloc;
+#endif
+#undef ALLOCATION_FIELDS
   }
 
  public:

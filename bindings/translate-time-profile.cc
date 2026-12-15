@@ -16,8 +16,15 @@
 
 #include "translate-time-profile.hh"
 #include <v8-version.h>
+#include <string_view>
 #include <vector>
+#include "per-isolate-data.hh"
 #include "profile-translator.hh"
+
+#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
+#error                                                                         \
+    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
+#endif
 
 namespace dd {
 
@@ -39,9 +46,18 @@ class TimeProfileTranslator : ProfileTranslator {
   X(children)                                                                  \
   X(contexts)
 
-#define X(name) v8::Local<v8::String> str_##name = NewString(#name);
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+#define X(name) #name,
+  static constexpr std::string_view kFieldNames[] = {FIELDS};
+#undef X
+  v8::Local<v8::DictionaryTemplate> nodeTemplate =
+      PerIsolateData::For(isolate)->GetDictionaryTemplate(
+          isolate, DictionaryTemplateId::kTimeProfileNode, kFieldNames);
+#else
+#define X(name) v8::Local<v8::String> str_##name = NewInternalizedString(#name);
   FIELDS
 #undef X
+#endif
 
   v8::Local<v8::Array> getContextsForNode(const v8::CpuProfileNode* node,
                                           uint32_t& hitcount) {
@@ -74,12 +90,19 @@ class TimeProfileTranslator : ProfileTranslator {
                                        v8::Local<v8::Integer> hitCount,
                                        v8::Local<v8::Array> children,
                                        v8::Local<v8::Array> contexts) {
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+#define X(name) name,
+    v8::MaybeLocal<v8::Value> values[] = {FIELDS};
+#undef X
+    return nodeTemplate->NewInstance(context, values);
+#else
     v8::Local<v8::Object> js_node = NewObject();
 #define X(name) Set(js_node, str_##name, name);
     FIELDS
 #undef X
-#undef FIELDS
     return js_node;
+#endif
+#undef FIELDS
   }
 
   v8::Local<v8::Array> GetLineNumberTimeProfileChildren(

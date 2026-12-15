@@ -18,16 +18,56 @@
 
 #include <algorithm>
 #include <optional>
+#include <string_view>
 
 #include <node_version.h>
+
+#include "per-isolate-data.hh"
+
+#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
+#error                                                                         \
+    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
+#endif
 
 using namespace v8;
 
 namespace dd {
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+namespace {
+static constexpr std::string_view kAllocationStatFieldNames[] = {
+    "inuseObjects",
+    "inuseSpaceBytes",
+    "allocObjects",
+    "allocSpaceBytes",
+};
+
+Local<Object> CreateAllocationObject(Local<Context> context,
+                                     Isolate* isolate,
+                                     Local<DictionaryTemplate> tmpl,
+                                     const AllocationProfileNodeStats& stats) {
+  MaybeLocal<Value> values[] = {
+      Number::New(isolate, static_cast<double>(stats.inuse_objects)),
+      Number::New(isolate, static_cast<double>(stats.inuse_space_bytes)),
+      Number::New(isolate, static_cast<double>(stats.alloc_objects)),
+      Number::New(isolate, static_cast<double>(stats.alloc_space_bytes)),
+  };
+  return tmpl->NewInstance(context, values);
+}
+}  // namespace
+#endif
+
 Local<Object> CreateAllocationObject(Local<Context> context,
                                      Isolate* isolate,
                                      const AllocationStatKeys& keys,
                                      const AllocationProfileNodeStats& stats) {
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+  (void)keys;
+  auto tmpl = PerIsolateData::For(isolate)->GetDictionaryTemplate(
+      isolate,
+      DictionaryTemplateId::kHeapAllocationStats,
+      kAllocationStatFieldNames);
+  return CreateAllocationObject(context, isolate, tmpl, stats);
+#else
   Local<Object> alloc_obj = Object::New(isolate);
   (void)alloc_obj->CreateDataProperty(
       context,
@@ -46,6 +86,7 @@ Local<Object> CreateAllocationObject(Local<Context> context,
       keys.alloc_space_bytes,
       Number::New(isolate, static_cast<double>(stats.alloc_space_bytes)));
   return alloc_obj;
+#endif
 }
 
 AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
@@ -107,20 +148,31 @@ Local<Array> TranslateAllocationStats(
   }
 
   auto context = isolate->GetCurrentContext();
+#if DD_V8_HAS_DICTIONARY_TEMPLATE
+  (void)keys;
+  auto tmpl = PerIsolateData::For(isolate)->GetDictionaryTemplate(
+      isolate,
+      DictionaryTemplateId::kHeapAllocationStats,
+      kAllocationStatFieldNames);
+  auto make_obj = [&](const AllocationProfileNodeStats& stats) {
+    return CreateAllocationObject(context, isolate, tmpl, stats);
+  };
+#else
   std::optional<AllocationStatKeys> local_keys;
   if (!keys) {
     local_keys.emplace(isolate);
     keys = &*local_keys;
   }
+  auto make_obj = [&](const AllocationProfileNodeStats& stats) {
+    return CreateAllocationObject(context, isolate, *keys, stats);
+  };
+#endif
 
   if (allocation_stats->size() == 1) {
     Local<Array> arr = Array::New(isolate, 1);
     HandleScope inner_scope(isolate);
     (void)arr->CreateDataProperty(
-        context,
-        0,
-        CreateAllocationObject(
-            context, isolate, *keys, allocation_stats->begin()->second));
+        context, 0, make_obj(allocation_stats->begin()->second));
     return arr;
   }
 
@@ -141,10 +193,8 @@ Local<Array> TranslateAllocationStats(
   Local<Array> arr = Array::New(isolate, entries.size());
   for (size_t i = 0; i < entries.size(); i++) {
     HandleScope inner_scope(isolate);
-    if (arr->CreateDataProperty(context,
-                                static_cast<uint32_t>(i),
-                                CreateAllocationObject(
-                                    context, isolate, *keys, *entries[i].stats))
+    if (arr->CreateDataProperty(
+               context, static_cast<uint32_t>(i), make_obj(*entries[i].stats))
             .IsNothing()) {
       return arr;
     }
