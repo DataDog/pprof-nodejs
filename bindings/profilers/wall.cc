@@ -1184,15 +1184,17 @@ Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
 }
 
 NAN_MODULE_INIT(WallProfiler::Init) {
+  auto isolate = v8::Isolate::GetCurrent();
   Local<FunctionTemplate> tpl = Nan::New<FunctionTemplate>(New);
   Local<String> className = Nan::New("TimeProfiler").ToLocalChecked();
   tpl->SetClassName(className);
   tpl->InstanceTemplate()->SetInternalFieldCount(1);
 
-  Nan::SetAccessor(tpl->InstanceTemplate(),
-                   Nan::New("context").ToLocalChecked(),
-                   GetContext,
-                   SetContext);
+  tpl->InstanceTemplate()->SetNativeDataProperty(
+      String::NewFromUtf8Literal(
+          isolate, "context", NewStringType::kInternalized),
+      GetContext,
+      SetContext);
 
   Nan::SetPrototypeMethod(tpl, "start", Start);
   Nan::SetPrototypeMethod(tpl, "stop", Stop);
@@ -1200,7 +1202,16 @@ NAN_MODULE_INIT(WallProfiler::Init) {
   Nan::SetPrototypeMethod(tpl,
                           "v8ProfilerStuckEventLoopDetected",
                           V8ProfilerStuckEventLoopDetected);
-  Nan::SetPrototypeMethod(tpl, "createContextHolder", CreateContextHolder);
+  auto createHolderTpl = FunctionTemplate::New(isolate,
+                                               CreateContextHolder,
+                                               Local<Value>(),
+                                               Signature::New(isolate, tpl),
+                                               1,
+                                               ConstructorBehavior::kThrow);
+  auto createHolderName = String::NewFromUtf8Literal(
+      isolate, "createContextHolder", NewStringType::kInternalized);
+  createHolderTpl->SetClassName(createHolderName);
+  tpl->PrototypeTemplate()->Set(createHolderName, createHolderTpl);
 
   Nan::SetAccessor(tpl->InstanceTemplate(),
                    Nan::New("state").ToLocalChecked(),
@@ -1210,12 +1221,9 @@ NAN_MODULE_INIT(WallProfiler::Init) {
                    Nan::New("metrics").ToLocalChecked(),
                    GetMetrics);
 
-  PerIsolateData::For(Isolate::GetCurrent())
-      ->WallProfilerConstructor()
-      .Reset(Nan::GetFunction(tpl).ToLocalChecked());
+  PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(
+      Nan::GetFunction(tpl).ToLocalChecked());
   Nan::Set(target, className, Nan::GetFunction(tpl).ToLocalChecked());
-
-  auto isolate = v8::Isolate::GetCurrent();
   // V8 property attributes are bit flags; combined values are valid.
   // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)
   v8::PropertyAttribute ReadOnlyDontDelete =
@@ -1307,7 +1315,7 @@ Local<Object> WallProfiler::CreateContextHolder(Isolate* isolate,
       wrapObjectTemplate_.Get(isolate)->NewInstance(v8Ctx).ToLocalChecked();
   // for easy access from JS when cpedKey is an ALS, it can do
   // als.getStore()?.[0];
-  wrap->Set(v8Ctx, 0, value).Check();
+  wrap->CreateDataProperty(v8Ctx, 0, value).Check();
   auto contextPtr = new PersistentContextPtr(this, wrap);
   contextPtr->Set(isolate, value);
   return wrap;
@@ -1389,23 +1397,48 @@ Local<Object> WallProfiler::GetMetrics(Isolate* isolate) {
   return metrics;
 }
 
-NAN_GETTER(WallProfiler::GetContext) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+namespace {
+template <typename Info>
+inline auto GetPropertyHolder(const Info& info, int)
+    -> decltype(info.HolderV2()) {
+  return info.HolderV2();
+}
+
+template <typename Info>
+inline Local<Object> GetPropertyHolder(const Info& info, long) {
+  return info.Holder();
+}
+
+template <typename T>
+inline Local<Object> GetPropertyHolder(const PropertyCallbackInfo<T>& info) {
+  return GetPropertyHolder(info, 0);
+}
+}  // namespace
+
+void WallProfiler::GetContext(Local<Name> /*property*/,
+                              const PropertyCallbackInfo<Value>& info) {
+  auto profiler =
+      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
   info.GetReturnValue().Set(profiler->GetContext(info.GetIsolate()));
 }
 
-NAN_SETTER(WallProfiler::SetContext) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+void WallProfiler::SetContext(Local<Name> /*property*/,
+                              Local<Value> value,
+                              const PropertyCallbackInfo<void>& info) {
+  auto profiler =
+      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
   profiler->SetContext(info.GetIsolate(), value);
 }
 
-NAN_METHOD(WallProfiler::CreateContextHolder) {
+void WallProfiler::CreateContextHolder(
+    const FunctionCallbackInfo<Value>& info) {
   auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
-  if (!profiler->useCPED()) {
-    return Nan::ThrowTypeError(
-        "CreateContextHolder can only be used with CPED");
-  }
   auto isolate = info.GetIsolate();
+  if (!profiler->useCPED()) {
+    isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
+        isolate, "CreateContextHolder can only be used with CPED")));
+    return;
+  }
   auto contextHolder = profiler->CreateContextHolder(
       isolate, isolate->GetCurrentContext(), info[0]);
   info.GetReturnValue().Set(contextHolder);

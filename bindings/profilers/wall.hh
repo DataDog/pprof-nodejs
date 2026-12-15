@@ -220,9 +220,13 @@ class WallProfiler : public Nan::ObjectWrap {
   static NAN_METHOD(V8ProfilerStuckEventLoopDetected);
   static NAN_METHOD(Dispose);
   static NAN_MODULE_INIT(Init);
-  static NAN_GETTER(GetContext);
-  static NAN_SETTER(SetContext);
-  static NAN_METHOD(CreateContextHolder);
+  static void GetContext(v8::Local<v8::Name> property,
+                         const v8::PropertyCallbackInfo<v8::Value>& info);
+  static void SetContext(v8::Local<v8::Name> property,
+                         v8::Local<v8::Value> value,
+                         const v8::PropertyCallbackInfo<void>& info);
+  static void CreateContextHolder(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
   static NAN_GETTER(SharedArrayGetter);
   static NAN_GETTER(GetMetrics);
 };
