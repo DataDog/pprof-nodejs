@@ -13,10 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import {join} from 'path';
+import {loadNativeBindings} from './native-bindings';
 
-const findBinding = require('node-gyp-build');
-const profiler = findBinding(join(__dirname, '..', '..'));
+const profiler = loadNativeBindings();
 
 export const TimeProfiler = profiler.TimeProfiler;
 export const constants = profiler.constants;
