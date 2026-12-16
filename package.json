@@ -40,7 +40,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "node-gyp-build": "^4.8.4",
-    "pprof-format": "^2.4.1",
+    "pprof-format": "^3.0.0",
     "source-map": "^0.8.0"
   },
   "devDependencies": {
