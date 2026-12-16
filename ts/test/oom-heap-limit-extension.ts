@@ -47,8 +47,18 @@ function heapLimit() {
   return v8.getHeapStatistics().heap_size_limit;
 }
 
-function inuseBytesFor(profile: Profile, fnName: string): number {
+function sampleBytesFor(
+  profile: Profile,
+  fnName: string,
+  valueType: string,
+): number {
   const st = profile.stringTable.strings;
+  const valueIdx = profile.sampleType.findIndex(
+    t => st[Number(t.type)] === valueType,
+  );
+  if (valueIdx < 0) {
+    return 0;
+  }
   const fnById = new Map(
     profile.function.map(f => [Number(f.id), st[Number(f.name)]]),
   );
@@ -62,7 +72,7 @@ function inuseBytesFor(profile: Profile, fnName: string): number {
   for (const s of profile.sample) {
     const names = s.locationId.flatMap(id => locById.get(Number(id)) || []);
     if (names.includes(fnName)) {
-      total += Number(s.value[1]);
+      total += Number(s.value[valueIdx]);
     }
   }
   return total;
@@ -117,10 +127,20 @@ heap.monitorOutOfMemory(
         const sampleTypes = profile.sampleType.map(
           st => profile.stringTable.strings[Number(st.type)],
         );
-        const leakBytes = inuseBytesFor(profile, 'leak');
-        const deadBytes = inuseBytesFor(profile, 'deadShortLivedChurn');
+        const leakInuse = sampleBytesFor(profile, 'leak', 'inuse_space');
+        const leakAlloc = sampleBytesFor(profile, 'leak', 'alloc_space');
+        const deadInuse = sampleBytesFor(
+          profile,
+          'deadShortLivedChurn',
+          'inuse_space',
+        );
+        const deadAlloc = sampleBytesFor(
+          profile,
+          'deadShortLivedChurn',
+          'alloc_space',
+        );
         console.log(
-          `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leak=${leakBytes}:dead=${deadBytes}`,
+          `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leakInuse=${leakInuse}:leakAlloc=${leakAlloc}:deadInuse=${deadInuse}:deadAlloc=${deadAlloc}`,
         );
         callbackInvoked = true;
         if (restartInCallback) {

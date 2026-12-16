@@ -52,7 +52,9 @@ export function usesInPlacePruner(): boolean {
   return Boolean(profiler.heapProfiler.usesInPlacePruner());
 }
 
-export type NearHeapLimitCallback = (profile: AllocationProfileNode) => void;
+export type NearHeapLimitCallback = (
+  profile: AllocationProfileNode | AllocationProfileNodeWithStats,
+) => void;
 
 export function monitorOutOfMemory(
   heapLimitExtensionSize: number,

@@ -343,10 +343,10 @@ export function monitorOutOfMemory(
   }
   let newCallback;
   if (typeof callback !== 'undefined') {
-    newCallback = (profile: AllocationProfileNode) => {
-      // Near-OOM capture always translates AllocationProfileNode entries
-      // without allocation stats, even when started with allocations = true.
-      callback(convertProfileWithMode(profile, false));
+    newCallback = (
+      profile: AllocationProfileNode | AllocationProfileNodeWithStats,
+    ) => {
+      callback(convertProfile(profile));
     };
   }
   const automatic = heapLimitExtensionSize === 'auto';

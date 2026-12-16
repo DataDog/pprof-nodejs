@@ -18,6 +18,7 @@
 #include <node.h>
 #include <v8-internal.h>
 #include <v8-profiler.h>
+#include <charconv>
 #include <cinttypes>
 #include <cstdint>
 #include <iterator>
@@ -309,6 +310,73 @@ class ActiveProfilers {  // NOLINT(misc-use-internal-linkage)
 static ActiveProfilers g_profilers;
 
 namespace {
+
+// V8 11.6 through 12.6 (Node.js 21, and 22 before 22.23.3) can deadlock when
+// a CPU profiler starts: https://issues.chromium.org/issues/41497149. Starting
+// it sends every compiled function to the profiler while holding the isolate's
+// code event dispatcher lock. Computing a function's line numbers can
+// allocate, and so start a GC, and the GC takes the same, non-recursive lock to
+// check whether it may compact code space. V8 12.7 made the lock recursive.
+// The check only takes the lock when code space compaction is enabled, so this
+// disables it while the profiler starts. V8 flags are process-wide, so it
+// counts the threads that are starting a profiler, and enables compaction again
+// when the last one is done. Node.js and Electron don't freeze V8 flags after
+// initialization, which setting them at runtime needs.
+#if (V8_MAJOR_VERSION == 11 && V8_MINOR_VERSION >= 6) ||                       \
+    (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 7)
+class CodeSpaceCompactionPause {
+ public:
+  CodeSpaceCompactionPause() : active_(Needed()) {
+    if (!active_) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (count_++ == 0) {
+      v8::V8::SetFlagsFromString("--no-compact-code-space");
+    }
+  }
+
+  ~CodeSpaceCompactionPause() {
+    if (!active_) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--count_ == 0) {
+      v8::V8::SetFlagsFromString("--compact-code-space");
+    }
+  }
+
+  CodeSpaceCompactionPause(const CodeSpaceCompactionPause&) = delete;
+  CodeSpaceCompactionPause& operator=(const CodeSpaceCompactionPause&) = delete;
+
+ private:
+  // Node.js 22.23.3 picked up V8's fix (nodejs/node#65402). Its V8 version is
+  // still 12.4.254.21 there, and only Node.js's suffix to it changed, from
+  // "-node.56" to "-node.57". All Node.js 22 releases share one binary, so
+  // this checks the V8 version the process runs. Node.js 21 never picked up
+  // the fix, and other embedders' V8 versions don't tell whether they did, so
+  // they get the pause.
+  static bool Needed() {
+    static const bool needed = [] {
+      constexpr std::string_view kFixedV8 = "12.4.";
+      constexpr std::string_view kNodeSuffix = "-node.";
+      constexpr int kFirstFixedNodeSuffix = 57;
+      std::string_view version = v8::V8::GetVersion();
+      if (version.substr(0, kFixedV8.size()) != kFixedV8) return true;
+      auto suffix = version.find(kNodeSuffix);
+      if (suffix == std::string_view::npos) return true;
+      auto number = version.substr(suffix + kNodeSuffix.size());
+      int value = 0;
+      auto result =
+          std::from_chars(number.data(), number.data() + number.size(), value);
+      return result.ec != std::errc() || value < kFirstFixedNodeSuffix;
+    }();
+    return needed;
+  }
+
+  const bool active_;
+  static inline std::mutex mutex_;
+  static inline int count_ = 0;
+};
+#else
+class CodeSpaceCompactionPause {};
+#endif
 
 #if DD_WALL_USE_SIGPROF
 class SignalHandler {
@@ -687,6 +755,10 @@ WallProfiler::WallProfiler(std::chrono::microseconds samplingPeriod,
 #endif
 
   if (withContexts_) {
+    // PushContext can't grow the buffer, so samples past its capacity get no
+    // context. Twice the samples a profile period is expected to have keeps
+    // their contexts when the capture comes late, e.g. after the event loop
+    // was blocked. Every capture swaps in a new buffer of the same capacity.
     contexts_.reserve(duration * 2 / samplingPeriod);
   }
 
@@ -937,7 +1009,15 @@ Result WallProfiler::StartImpl() {
     isolate->AddGCEpilogueCallback(&GCEpilogueCallback, this);
   }
 
-  if (auto res = StartInternal(); !res.success) {
+  Result res;
+  {
+    // Only the first profile a v8::CpuProfiler starts sends it the compiled
+    // functions; a restart starts the next profile while the previous one is
+    // still running.
+    CodeSpaceCompactionPause pause;
+    res = StartInternal();
+  }
+  if (!res.success) {
     // StartInternal may have left v8 cpu profiling running and (if
     // CreateV8CpuProfiler succeeded) we hold a cpuProfiler_, a g_profilers
     // entry, and possibly GC pro/epilogue callbacks. Tear them all down so
@@ -1184,15 +1264,17 @@ Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
 }
 
 NAN_MODULE_INIT(WallProfiler::Init) {
+  auto isolate = v8::Isolate::GetCurrent();
   Local<FunctionTemplate> tpl = Nan::New<FunctionTemplate>(New);
   Local<String> className = Nan::New("TimeProfiler").ToLocalChecked();
   tpl->SetClassName(className);
   tpl->InstanceTemplate()->SetInternalFieldCount(1);
 
-  Nan::SetAccessor(tpl->InstanceTemplate(),
-                   Nan::New("context").ToLocalChecked(),
-                   GetContext,
-                   SetContext);
+  tpl->InstanceTemplate()->SetNativeDataProperty(
+      String::NewFromUtf8Literal(
+          isolate, "context", NewStringType::kInternalized),
+      GetContext,
+      SetContext);
 
   Nan::SetPrototypeMethod(tpl, "start", Start);
   Nan::SetPrototypeMethod(tpl, "stop", Stop);
@@ -1200,7 +1282,16 @@ NAN_MODULE_INIT(WallProfiler::Init) {
   Nan::SetPrototypeMethod(tpl,
                           "v8ProfilerStuckEventLoopDetected",
                           V8ProfilerStuckEventLoopDetected);
-  Nan::SetPrototypeMethod(tpl, "createContextHolder", CreateContextHolder);
+  auto createHolderTpl = FunctionTemplate::New(isolate,
+                                               CreateContextHolder,
+                                               Local<Value>(),
+                                               Signature::New(isolate, tpl),
+                                               1,
+                                               ConstructorBehavior::kThrow);
+  auto createHolderName = String::NewFromUtf8Literal(
+      isolate, "createContextHolder", NewStringType::kInternalized);
+  createHolderTpl->SetClassName(createHolderName);
+  tpl->PrototypeTemplate()->Set(createHolderName, createHolderTpl);
 
   Nan::SetAccessor(tpl->InstanceTemplate(),
                    Nan::New("state").ToLocalChecked(),
@@ -1210,12 +1301,9 @@ NAN_MODULE_INIT(WallProfiler::Init) {
                    Nan::New("metrics").ToLocalChecked(),
                    GetMetrics);
 
-  PerIsolateData::For(Isolate::GetCurrent())
-      ->WallProfilerConstructor()
-      .Reset(Nan::GetFunction(tpl).ToLocalChecked());
+  PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(
+      Nan::GetFunction(tpl).ToLocalChecked());
   Nan::Set(target, className, Nan::GetFunction(tpl).ToLocalChecked());
-
-  auto isolate = v8::Isolate::GetCurrent();
   // V8 property attributes are bit flags; combined values are valid.
   // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)
   v8::PropertyAttribute ReadOnlyDontDelete =
@@ -1307,7 +1395,7 @@ Local<Object> WallProfiler::CreateContextHolder(Isolate* isolate,
       wrapObjectTemplate_.Get(isolate)->NewInstance(v8Ctx).ToLocalChecked();
   // for easy access from JS when cpedKey is an ALS, it can do
   // als.getStore()?.[0];
-  wrap->Set(v8Ctx, 0, value).Check();
+  wrap->CreateDataProperty(v8Ctx, 0, value).Check();
   auto contextPtr = new PersistentContextPtr(this, wrap);
   contextPtr->Set(isolate, value);
   return wrap;
@@ -1389,23 +1477,48 @@ Local<Object> WallProfiler::GetMetrics(Isolate* isolate) {
   return metrics;
 }
 
-NAN_GETTER(WallProfiler::GetContext) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+namespace {
+template <typename Info>
+inline auto GetPropertyHolder(const Info& info, int)
+    -> decltype(info.HolderV2()) {
+  return info.HolderV2();
+}
+
+template <typename Info>
+inline Local<Object> GetPropertyHolder(const Info& info, long) {
+  return info.Holder();
+}
+
+template <typename T>
+inline Local<Object> GetPropertyHolder(const PropertyCallbackInfo<T>& info) {
+  return GetPropertyHolder(info, 0);
+}
+}  // namespace
+
+void WallProfiler::GetContext(Local<Name> /*property*/,
+                              const PropertyCallbackInfo<Value>& info) {
+  auto profiler =
+      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
   info.GetReturnValue().Set(profiler->GetContext(info.GetIsolate()));
 }
 
-NAN_SETTER(WallProfiler::SetContext) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+void WallProfiler::SetContext(Local<Name> /*property*/,
+                              Local<Value> value,
+                              const PropertyCallbackInfo<void>& info) {
+  auto profiler =
+      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
   profiler->SetContext(info.GetIsolate(), value);
 }
 
-NAN_METHOD(WallProfiler::CreateContextHolder) {
+void WallProfiler::CreateContextHolder(
+    const FunctionCallbackInfo<Value>& info) {
   auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
-  if (!profiler->useCPED()) {
-    return Nan::ThrowTypeError(
-        "CreateContextHolder can only be used with CPED");
-  }
   auto isolate = info.GetIsolate();
+  if (!profiler->useCPED()) {
+    isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
+        isolate, "CreateContextHolder can only be used with CPED")));
+    return;
+  }
   auto contextHolder = profiler->CreateContextHolder(
       isolate, isolate->GetCurrentContext(), info[0]);
   info.GetReturnValue().Set(contextHolder);
@@ -1513,7 +1626,8 @@ void WallProfiler::PushContext(int64_t time_from,
                                Isolate* isolate) {
   // Be careful this is called in a signal handler context therefore all
   // operations must be async signal safe (in particular no allocations).
-  // Our ring buffer avoids allocations.
+  // Below the capacity reserved up front, push_back doesn't allocate; samples
+  // beyond it get no context.
   if (contexts_.size() < contexts_.capacity()) {
     contexts_.push_back({GetContextPtrSignalSafe(isolate),
                          time_from,

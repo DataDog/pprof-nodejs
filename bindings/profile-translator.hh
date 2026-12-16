@@ -20,9 +20,9 @@ namespace dd {
 class ProfileTranslator {
  protected:
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
 
  private:
-  v8::Local<v8::Context> context = isolate->GetCurrentContext();
   v8::Local<v8::Array> emptyArray = v8::Array::New(isolate, 0);
 
  protected:
@@ -47,6 +47,12 @@ class ProfileTranslator {
 
   v8::Local<v8::String> NewString(const char* str) {
     return v8::String::NewFromUtf8(isolate, str).ToLocalChecked();
+  }
+
+  template <int N>
+  v8::Local<v8::String> NewInternalizedString(const char (&literal)[N]) {
+    return v8::String::NewFromUtf8Literal(
+        isolate, literal, v8::NewStringType::kInternalized);
   }
 
   v8::MaybeLocal<v8::Value> Get(v8::Local<v8::Array> arr, uint32_t index) {

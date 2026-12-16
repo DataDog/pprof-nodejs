@@ -46,7 +46,6 @@
 #include <algorithm>
 #include <atomic>
 #include <new>
-#include <vector>
 
 // Byte offset, within an object created from an API template such as
 // ThreadContext's, of the pointer stored in internal field 0. Different
@@ -238,7 +237,8 @@ class CtxWrap {
                           Local<Context> context,
                           Local<Value> attrs_val,
                           size_t existing_size,
-                          std::vector<uint8_t>* out,
+                          uint8_t* out,
+                          size_t* out_size,
                           bool* out_truncated);
 
   // Splice `appended` onto the end of the record: in place if it fits in the
@@ -247,7 +247,8 @@ class CtxWrap {
   // case `this` is destroyed before returning, so the caller must not touch it
   // afterwards. Returns false if the allocation fails.
   bool AppendEncoded(Local<Object> holder,
-                     const std::vector<uint8_t>& appended);
+                     const uint8_t* appended,
+                     size_t appended_size);
 
   explicit CtxWrap(size_t capacity);
   ~CtxWrap();
@@ -427,11 +428,7 @@ bool CopyBytes(Local<Value> value, size_t expected_bytes, uint8_t* out) {
   if (!value->IsUint8Array()) return false;
   Local<Uint8Array> arr = value.As<Uint8Array>();
   if (arr->ByteLength() != expected_bytes) return false;
-  uint8_t* base =
-      static_cast<uint8_t*>(arr->Buffer()->GetBackingStore()->Data()) +
-      arr->ByteOffset();
-  memcpy(out, base, expected_bytes);
-  return true;
+  return arr->CopyContents(out, expected_bytes) == expected_bytes;
 }
 
 // Read a trace-flags argument: the W3C trace-flags byte that accompanies the
@@ -475,8 +472,10 @@ bool CtxWrap::EncodeAttrs(Isolate* isolate,
                           Local<Context> context,
                           Local<Value> attrs_val,
                           size_t existing_size,
-                          std::vector<uint8_t>* out,
+                          uint8_t* out,
+                          size_t* out_size,
                           bool* out_truncated) {
+  *out_size = 0;
   if (attrs_val->IsUndefined() || attrs_val->IsNull()) return true;
   if (!attrs_val->IsArray()) {
     isolate->ThrowError(
@@ -490,61 +489,67 @@ bool CtxWrap::EncodeAttrs(Isolate* isolate,
     return false;
   }
 
-  // Reserve a conservative upper bound; reallocations are cheap but
-  // unnecessary for the typical small attribute set.
-  out->reserve(out->size() + static_cast<size_t>(n) * 4);
+  size_t written = 0;
   for (uint32_t i = 0; i < n; ++i) {
     Local<Value> val_val;
     if (!attrs->Get(context, i).ToLocal(&val_val)) return false;
     // null / undefined / array holes mean "no value at this key index".
     if (val_val->IsUndefined() || val_val->IsNull()) continue;
     Local<String> v;
-    if (!val_val->ToString(context).ToLocal(&v)) return false;
-#if NODE_MAJOR_VERSION >= 24
-    int v_utf8_len = static_cast<int>(v->Utf8LengthV2(isolate));
-#else
-    int v_utf8_len = v->Utf8Length(isolate);
-#endif
-    // The on-the-wire val_len prefix is a uint8, so individual values
-    // longer than 255 UTF-8 bytes are silently truncated to 255.
-    int v_budget = v_utf8_len > 255 ? 255 : v_utf8_len;
-
-    const size_t needed = 2u + static_cast<size_t>(v_budget);
-    if (existing_size + out->size() + needed > MAX_ATTRS_DATA_SIZE) {
-      // Doesn't fit in the remaining budget; drop this entry and set the
-      // truncated flag. Smaller subsequent entries may still fit, so we
-      // continue rather than break.
-      *out_truncated = true;
-      continue;
+    if (val_val->IsString()) {
+      v = val_val.As<String>();
+    } else if (!val_val->ToString(context).ToLocal(&v)) {
+      return false;
     }
 
-    const size_t entry_off = out->size();
-    out->resize(entry_off + needed);
-    (*out)[entry_off] = static_cast<uint8_t>(i);
+    // Fast path: every UTF-16 code unit encodes to at most 3 UTF-8 bytes, so
+    // if 3 * Length() fits inside both the 255-byte entry cap and the remaining
+    // record budget, we can encode in a single pass without calling Utf8Length.
+    const size_t max_utf8 = static_cast<size_t>(v->Length()) * 3u;
+    int v_budget;
+    if (max_utf8 <= 255u &&
+        existing_size + written + 2u + max_utf8 <= MAX_ATTRS_DATA_SIZE) {
+      v_budget = static_cast<int>(max_utf8);
+    } else {
+#if NODE_MAJOR_VERSION >= 24
+      int v_utf8_len = static_cast<int>(v->Utf8LengthV2(isolate));
+#else
+      int v_utf8_len = v->Utf8Length(isolate);
+#endif
+      // The on-the-wire val_len prefix is a uint8, so individual values
+      // longer than 255 UTF-8 bytes are silently truncated to 255.
+      v_budget = v_utf8_len > 255 ? 255 : v_utf8_len;
+      if (existing_size + written + 2u + static_cast<size_t>(v_budget) >
+          MAX_ATTRS_DATA_SIZE) {
+        // Doesn't fit in the remaining budget; drop this entry and set the
+        // truncated flag. Smaller subsequent entries may still fit, so we
+        // continue rather than break.
+        *out_truncated = true;
+        continue;
+      }
+    }
+
+    out[written] = static_cast<uint8_t>(i);
     // WriteUtf8 returns the actual number of bytes written, which can be
     // less than v_budget when the cap lands inside a multibyte codepoint
-    // — WriteUtf8 stops before writing a partial sequence. Use that count
-    // as the length prefix, and shrink the buffer back so the next entry
-    // starts at exactly the right offset.
+    // — WriteUtf8 stops before writing a partial sequence.
 #if NODE_MAJOR_VERSION >= 24
     int v_written = static_cast<int>(
         v->WriteUtf8V2(isolate,
-                       reinterpret_cast<char*>(&(*out)[entry_off + 2]),
+                       reinterpret_cast<char*>(&out[written + 2]),
                        static_cast<size_t>(v_budget),
                        String::WriteFlags::kNone));
 #else
-    int v_written =
-        v->WriteUtf8(isolate,
-                     reinterpret_cast<char*>(&(*out)[entry_off + 2]),
-                     v_budget,
-                     nullptr,
-                     String::NO_NULL_TERMINATION);
+    int v_written = v->WriteUtf8(isolate,
+                                 reinterpret_cast<char*>(&out[written + 2]),
+                                 v_budget,
+                                 nullptr,
+                                 String::NO_NULL_TERMINATION);
 #endif
-    (*out)[entry_off + 1] = static_cast<uint8_t>(v_written);
-    if (v_written < v_budget) {
-      out->resize(entry_off + 2u + static_cast<size_t>(v_written));
-    }
+    out[written + 1] = static_cast<uint8_t>(v_written);
+    written += 2u + static_cast<size_t>(v_written);
   }
+  *out_size = written;
   return true;
 }
 
@@ -584,9 +589,11 @@ void CtxWrap::New(const FunctionCallbackInfo<Value>& args) {
   // eBPF readers that copy the record into a fixed-size kernel buffer);
   // entries that wouldn't fit are silently dropped and recorded via the
   // truncated flag below.
-  std::vector<uint8_t> attrs_buf;
+  uint8_t attrs_buf[MAX_ATTRS_DATA_SIZE];
+  size_t attrs_size = 0;
   bool truncated = false;
-  if (!EncodeAttrs(isolate, context, args[3], 0, &attrs_buf, &truncated)) {
+  if (!EncodeAttrs(
+          isolate, context, args[3], 0, attrs_buf, &attrs_size, &truncated)) {
     return;
   }
 
@@ -596,7 +603,7 @@ void CtxWrap::New(const FunctionCallbackInfo<Value>& args) {
   // strategy would buy is dwarfed by the existing memory footprint and
   // doesn't change the geometric-growth amortized cost of subsequent
   // appends).
-  size_t capacity = std::max(attrs_buf.size(), MIN_INITIAL_CAPACITY);
+  size_t capacity = std::max(attrs_size, MIN_INITIAL_CAPACITY);
   CtxWrap* self = CtxWrap::Create(capacity);
   if (self == nullptr) {
     isolate->ThrowError("allocation failed");
@@ -607,9 +614,9 @@ void CtxWrap::New(const FunctionCallbackInfo<Value>& args) {
   memcpy(record->trace_id, trace_id, sizeof(trace_id));
   memcpy(record->span_id, span_id, sizeof(span_id));
   record->trace_flags = trace_flags;
-  record->attrs_data_size = static_cast<uint16_t>(attrs_buf.size());
-  if (!attrs_buf.empty()) {
-    memcpy(record->attrs_data, attrs_buf.data(), attrs_buf.size());
+  record->attrs_data_size = static_cast<uint16_t>(attrs_size);
+  if (attrs_size > 0) {
+    memcpy(record->attrs_data, attrs_buf, attrs_size);
   }
 
   // OTEP-4947 publication protocol: order the `valid = 1` store after every
@@ -654,14 +661,16 @@ void CtxWrap::Append(const FunctionCallbackInfo<Value>& args) {
     return;
   }
 
-  std::vector<uint8_t> appended;
+  uint8_t appended[MAX_ATTRS_DATA_SIZE];
+  size_t appended_size = 0;
   bool truncated = false;
   self->encoding_ = true;
   const bool encoded = EncodeAttrs(isolate,
                                    context,
                                    args[0],
                                    self->record()->attrs_data_size,
-                                   &appended,
+                                   appended,
+                                   &appended_size,
                                    &truncated);
   // EncodeAttrs was the only thing that can run user JS, so the
   // reentrancy guard had to span only it.
@@ -674,9 +683,9 @@ void CtxWrap::Append(const FunctionCallbackInfo<Value>& args) {
   // Nothing to append — either the input array was empty, every slot was
   // null/undefined, or every entry was dropped because the record is
   // already at the cap.
-  if (appended.empty()) return;
+  if (appended_size == 0) return;
 
-  if (!self->AppendEncoded(args.This(), appended)) {
+  if (!self->AppendEncoded(args.This(), appended, appended_size)) {
     isolate->ThrowError("allocation failed");
   }
 }
@@ -687,9 +696,10 @@ void CtxWrap::Append(const FunctionCallbackInfo<Value>& args) {
 // `record()->attrs_data_size <= capacity_`. See the declaration for the
 // `this`-is-destroyed caveat on the growing path.
 bool CtxWrap::AppendEncoded(Local<Object> holder,
-                            const std::vector<uint8_t>& appended) {
+                            const uint8_t* appended,
+                            size_t appended_size) {
   const size_t current_used = record()->attrs_data_size;
-  const size_t new_used = current_used + appended.size();
+  const size_t new_used = current_used + appended_size;
   // EncodeAttrs already enforced the cap; new_used <= MAX_ATTRS_DATA_SIZE.
 
   if (new_used <= capacity_) {
@@ -704,8 +714,7 @@ bool CtxWrap::AppendEncoded(Local<Object> holder,
     // mid-append sees either the old size (old extent, ignores the
     // half-written tail) or the new size (full new extent, all bytes
     // written). Either is consistent.
-    memcpy(
-        &record()->attrs_data[current_used], appended.data(), appended.size());
+    memcpy(&record()->attrs_data[current_used], appended, appended_size);
     std::atomic_signal_fence(std::memory_order_release);
     *reinterpret_cast<volatile uint16_t*>(&record()->attrs_data_size) =
         static_cast<uint16_t>(new_used);
@@ -726,9 +735,8 @@ bool CtxWrap::AppendEncoded(Local<Object> holder,
   memcpy(
       new_self->record(), record(), sizeof(OtelThreadCtxRecord) + current_used);
   // Append the new entries and update attrs_data_size.
-  memcpy(&new_self->record()->attrs_data[current_used],
-         appended.data(),
-         appended.size());
+  memcpy(
+      &new_self->record()->attrs_data[current_used], appended, appended_size);
   new_self->record()->attrs_data_size = static_cast<uint16_t>(new_used);
 
   // Publish: the internal-field store inside Wrap() is the atomic boundary

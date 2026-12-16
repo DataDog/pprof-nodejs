@@ -1339,28 +1339,45 @@ describe('OOMMonitoring', () => {
     assert.strictEqual(code, 0, output);
   });
 
-  function assertOomLiveOnlyCallbackOutput(output: string) {
+  function assertOomCallbackOutput(output: string) {
     assert.ok(output.includes('NearHeapLimit(count=1)'), output);
     assert.ok(
       !output.includes(':deadShortLivedChurn:'),
       `dead churn must be excluded from stderr OOM dump\n${output}`,
     );
+    const expectFourFields =
+      process.platform !== 'win32' &&
+      Number(process.versions.node.split('.')[0]) === 26;
+    const expectedTypes = expectFourFields
+      ? 'inuse_objects,alloc_objects,inuse_space,alloc_space'
+      : 'inuse_objects,inuse_space';
     const match = output.match(
-      /oom-callback:inuse_objects,inuse_space:samples=(\d+):leak=(\d+):dead=(\d+)/,
+      /oom-callback:([^:]+):samples=(\d+):leakInuse=(\d+):leakAlloc=(\d+):deadInuse=(\d+):deadAlloc=(\d+)/,
     );
     if (!match) {
       throw new Error(`expected oom-callback summary in output\n${output}`);
     }
-    assert.ok(Number(match[1]) > 0, `expected samples > 0\n${output}`);
-    assert.ok(Number(match[2]) > 0, `expected leak inuse_space > 0\n${output}`);
+    assert.strictEqual(match[1], expectedTypes, output);
+    assert.ok(Number(match[2]) > 0, `expected samples > 0\n${output}`);
+    assert.ok(Number(match[3]) > 0, `expected leak inuse_space > 0\n${output}`);
     assert.strictEqual(
-      Number(match[3]),
+      Number(match[5]),
       0,
       `expected deadShortLivedChurn inuse_space === 0\n${output}`,
     );
+    if (expectFourFields) {
+      assert.ok(
+        Number(match[4]) > 0,
+        `expected leak alloc_space > 0\n${output}`,
+      );
+      assert.ok(
+        Number(match[6]) > 0,
+        `expected deadShortLivedChurn alloc_space > 0\n${output}`,
+      );
+    }
   }
 
-  it('should invoke OOM Async JS callback with a live-only profile excluding dead churn in allocation mode', async function () {
+  it('should invoke OOM Async JS callback with allocation stats in allocation mode', async function () {
     if (Number(process.versions.node.split('.')[0]) < 26) {
       this.skip();
     }
@@ -1370,11 +1387,11 @@ describe('OOMMonitoring', () => {
       CONFIGURED_HEAP_EXTENSION,
       'allocations-callback',
     );
-    assertOomLiveOnlyCallbackOutput(output);
+    assertOomCallbackOutput(output);
     assert.strictEqual(code, 0, output);
   });
 
-  it('should invoke OOM Interrupt JS callback with a live-only profile excluding dead churn in allocation mode', async function () {
+  it('should invoke OOM Interrupt JS callback with allocation stats in allocation mode', async function () {
     if (Number(process.versions.node.split('.')[0]) < 26) {
       this.skip();
     }
@@ -1384,7 +1401,7 @@ describe('OOMMonitoring', () => {
       CONFIGURED_HEAP_EXTENSION,
       'allocations-interrupt',
     );
-    assertOomLiveOnlyCallbackOutput(output);
+    assertOomCallbackOutput(output);
     assert.strictEqual(code, 0, output);
   });
 
@@ -1403,31 +1420,23 @@ describe('OOMMonitoring', () => {
     assert.strictEqual(code, 0, output);
   });
 
-  async function runOomFixture(
-    script: string,
-    heapLimitExtensionSize: string,
-    mode = '',
-  ) {
-    const proc = fork(
-      path.join(__dirname, script),
-      [heapLimitExtensionSize, mode],
-      {
-        env: {
-          ...process.env,
-          // Fixture children terminate via process.exit(0) without releasing
-          // retained memory; disable LSAN leak detection on exit.
-          LSAN_OPTIONS: 'detect_leaks=0',
-        },
-        execArgv: [
-          '--expose-gc',
-          '--max-old-space-size=64',
-          '--max-semi-space-size=4',
-          // V8 can grant and restore an early extension in the same GC.
-          '--no-detect-ineffective-gcs-near-heap-limit',
-        ],
-        silent: true,
+  async function runOomFixture(script: string, ...args: string[]) {
+    const proc = fork(path.join(__dirname, script), args, {
+      env: {
+        ...process.env,
+        // Fixture children terminate via process.exit(0) without releasing
+        // retained memory; disable LSAN leak detection on exit.
+        LSAN_OPTIONS: 'detect_leaks=0',
       },
-    );
+      execArgv: [
+        '--expose-gc',
+        '--max-old-space-size=64',
+        '--max-semi-space-size=4',
+        // V8 can grant and restore an early extension in the same GC.
+        '--no-detect-ineffective-gcs-near-heap-limit',
+      ],
+      silent: true,
+    });
     let output = '';
 
     proc.stdout?.on('data', chunk => {
@@ -1518,6 +1527,47 @@ describe('OOMMonitoring', () => {
     );
   });
 
+  // A dumped folded stack: "<frames> <count> <bytes>", with a nonzero count.
+  const FOLDED_STACK_LINE = /allocateChunk:\d+ [1-9]\d* \d+/;
+
+  async function assertOomProfileReported(script: string, marker: string) {
+    const {code, output} = await runOomFixture(script);
+    assert.strictEqual(code, 0, `fixture reported a failure\n${output}`);
+    assert.ok(
+      output.includes(marker),
+      `the OOM callback did not report a checked profile\n${output}`,
+    );
+    assert.match(
+      output,
+      FOLDED_STACK_LINE,
+      `the folded stack dump carried no allocations\n${output}`,
+    );
+  }
+
+  // Regression guard: no yielding, so only an inline capture can dump. The
+  // fixture has no callback and is expected to die, so only the dump is read.
+  it('should capture the near-OOM profile without yielding', async function () {
+    if (Number(process.versions.node.split('.')[0]) < 26) {
+      this.skip();
+    }
+    this.timeout(30000);
+    const {output} = await runOomFixture('oom-allocation-profile-sync.js');
+    assert.match(
+      output,
+      FOLDED_STACK_LINE,
+      `the folded stack dump carried no allocations\n${output}`,
+    );
+  });
+
+  // Not version-gated: this translation branch must hold on every version.
+  it('should report in-use stats in the near-OOM profile', async function () {
+    this.timeout(30000);
+    await assertOomProfileReported(
+      'oom-inuse-profile.js',
+      'inuseProfileChecked',
+    );
+  });
+
   it('should call external process upon OOM', async function () {
     // this test is very slow on some configs (asan/valgrind)
     this.timeout(20000);
@@ -1538,7 +1588,8 @@ describe('OOMMonitoring', () => {
         }
       });
     });
-    assert.equal(fs.readFileSync(checkFilePath), 'ok');
+    const checkResult = fs.readFileSync(checkFilePath, 'utf8');
     fs.unlinkSync(checkFilePath);
+    assert.strictEqual(checkResult, 'ok', `export check said: ${checkResult}`);
   });
 });

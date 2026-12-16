@@ -46,6 +46,12 @@ class SamplingHeapPruner {
   AllocationProfileNodeStatsMap BuildStats(
       const std::vector<v8::AllocationProfile::Sample>& samples);
 
+  // Read-only variant of BuildStats() for NearHeapLimit: checks session
+  // continuity and applies watermark_ on a local copy without mutating pruner
+  // state or scheduling a downgrade.
+  AllocationProfileNodeStatsMap BuildStatsReadOnly(
+      const std::vector<v8::AllocationProfile::Sample>& samples) const;
+
   // Prunes dead samples (cleared by GC) with sample_id <= watermark_. Must run
   // on the JS thread right after BuildStats() and v8::AllocationProfile
   // destruction. If OnWeakCallback is not yet resolved and only dead samples

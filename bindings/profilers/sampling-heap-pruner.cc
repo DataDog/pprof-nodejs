@@ -202,6 +202,19 @@ AllocationProfileNodeStatsMap SamplingHeapPruner::BuildStats(
       samples, watermark, IsActive() ? &last_dead_count_ : nullptr);
 }
 
+AllocationProfileNodeStatsMap SamplingHeapPruner::BuildStatsReadOnly(
+    const std::vector<v8::AllocationProfile::Sample>& samples) const {
+  uint64_t watermark = watermark_;
+  uint64_t* watermark_ptr = nullptr;
+  if (IsActive()) {
+    auto* p = CurrentProfiler(slot_, profiler_, interval_, stack_depth_);
+    if (p && p->last_sample_id_ >= watermark_) {
+      watermark_ptr = &watermark;
+    }
+  }
+  return BuildAllocationStatsByNodeId(samples, watermark_ptr);
+}
+
 // Reclaims V8's sampler into live-only mode (kSamplingNoFlags) after a runtime
 // mismatch (including mid-session replacement by an external tool).
 void SamplingHeapPruner::DowngradeToLive(v8::Isolate* isolate) {
@@ -313,6 +326,11 @@ void SamplingHeapPruner::Start(v8::Isolate* isolate,
 
 AllocationProfileNodeStatsMap SamplingHeapPruner::BuildStats(
     const std::vector<v8::AllocationProfile::Sample>& samples) {
+  return BuildAllocationStatsByNodeId(samples);
+}
+
+AllocationProfileNodeStatsMap SamplingHeapPruner::BuildStatsReadOnly(
+    const std::vector<v8::AllocationProfile::Sample>& samples) const {
   return BuildAllocationStatsByNodeId(samples);
 }
 

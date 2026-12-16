@@ -27,7 +27,14 @@
 namespace dd {
 
 struct Node {
-  using Allocation = v8::AllocationProfile::Allocation;
+  struct Allocation {
+    size_t size = 0;
+    // Live object count (capped to unsigned int) for stderr dump and JSON
+    // export.
+    unsigned int count = 0;
+    AllocationProfileNodeStats stats;
+  };
+
   std::string name;
   std::string script_name;
   int line_number;
@@ -35,11 +42,14 @@ struct Node {
   int script_id;
   std::vector<std::shared_ptr<Node>> children;
   std::vector<Allocation> allocations;
+  // Set on every node iff the profile was captured with allocation stats.
+  bool has_allocation_stats = false;
 };
 
 std::shared_ptr<Node> TranslateAllocationProfileToCpp(
     v8::AllocationProfile::Node* node,
-    const AllocationProfileNodeStatsMap* live_stats = nullptr);
+    const AllocationProfileNodeStatsMap* stats = nullptr,
+    bool with_allocation_stats = false);
 
 v8::Local<v8::Value> TranslateAllocationProfile(Node* node);
 v8::Local<v8::Value> TranslateAllocationProfile(

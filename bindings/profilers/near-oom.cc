@@ -16,16 +16,18 @@
 
 #include "near-oom.hh"
 
+#include "allocation-profile.hh"
 #include "defer.hh"
 #include "heap.hh"
 #include "per-isolate-data.hh"
 #include "translate-heap-profile.hh"
 
 #include <algorithm>
-#include <chrono>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <node.h>
@@ -48,12 +50,15 @@ static void dumpAllocationProfile(FILE* file,
                  node->name.empty() ? "(anonymous)" : node->name.c_str(),
                  node->line_number);
   cur_stack += buf;
-  for (auto& allocation : node->allocations) {
+  for (const auto& allocation : node->allocations) {
+    if (allocation.count == 0) {
+      continue;
+    }
     (void)fprintf(file,
                   "%s %u %zu\n",
                   cur_stack.c_str(),
                   allocation.count,
-                  allocation.count * allocation.size);
+                  static_cast<size_t>(allocation.count) * allocation.size);
   }
   for (auto& child : node->children) {
     dumpAllocationProfile(file, child.get(), cur_stack);
@@ -66,36 +71,173 @@ static void dumpAllocationProfile(FILE* file, Node* node) {
   dumpAllocationProfile(file, node, stack);
 }
 
-static void dumpAllocationProfileAsJSON(FILE* file, Node* node) {
-  (void)fprintf(
-      file,
-      R"({"name":"%s","scriptName":"%s","scriptId":%d,"lineNumber":%d,"columnNumber":%d,"children":[)",
-      node->name.c_str(),
-      node->script_name.c_str(),
+namespace {
+class UvFileWriter {
+ public:
+  UvFileWriter(uv_loop_t* loop, uv_file fd) : loop_(loop), fd_(fd) {}
+
+  void Write(const char* data, size_t len) {
+    if (failed_ || len == 0) {
+      return;
+    }
+    if (len > sizeof(buf_) - pos_) {
+      Flush();
+      if (failed_) {
+        return;
+      }
+      if (len >= sizeof(buf_)) {
+        WriteAll(data, len);
+        return;
+      }
+    }
+    std::memcpy(buf_ + pos_, data, len);
+    pos_ += len;
+  }
+
+  void Write(std::string_view sv) { Write(sv.data(), sv.size()); }
+
+  void WriteChar(char c) { Write(&c, 1); }
+
+  bool Flush() {
+    if (failed_) {
+      return false;
+    }
+    if (pos_ > 0) {
+      WriteAll(buf_, pos_);
+      pos_ = 0;
+    }
+    return !failed_;
+  }
+
+ private:
+  void WriteAll(const char* data, size_t len) {
+    size_t offset = 0;
+    while (offset < len) {
+      uv_buf_t uv_buf = uv_buf_init(
+          const_cast<char*>(data + offset),
+          static_cast<unsigned int>(std::min<size_t>(
+              len - offset, std::numeric_limits<unsigned int>::max())));
+      uv_fs_t req{};
+      int r = uv_fs_write(loop_, &req, fd_, &uv_buf, 1, -1, nullptr);
+      uv_fs_req_cleanup(&req);
+      if (r <= 0) {
+        (void)fprintf(stderr,
+                      "Failed to write temp file: %s\n",
+                      r < 0 ? uv_strerror(r) : "short write");
+        failed_ = true;
+        return;
+      }
+      offset += static_cast<size_t>(r);
+    }
+  }
+
+  uv_loop_t* loop_;
+  uv_file fd_;
+  size_t pos_ = 0;
+  bool failed_ = false;
+  char buf_[32 * 1024];
+};
+}  // namespace
+
+static void WriteJsonString(UvFileWriter& writer, const std::string& str) {
+  writer.WriteChar('"');
+  size_t run_start = 0;
+  for (size_t i = 0; i < str.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(str[i]);
+    const char* esc = nullptr;
+    char unicode_buf[7];
+    switch (c) {
+      case '"':
+        esc = "\\\"";
+        break;
+      case '\\':
+        esc = "\\\\";
+        break;
+      case '\b':
+        esc = "\\b";
+        break;
+      case '\f':
+        esc = "\\f";
+        break;
+      case '\n':
+        esc = "\\n";
+        break;
+      case '\r':
+        esc = "\\r";
+        break;
+      case '\t':
+        esc = "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          (void)snprintf(unicode_buf, sizeof(unicode_buf), "\\u%04x", c);
+          esc = unicode_buf;
+        }
+        break;
+    }
+    if (esc) {
+      if (i > run_start) {
+        writer.Write(str.data() + run_start, i - run_start);
+      }
+      writer.Write(esc, std::strlen(esc));
+      run_start = i + 1;
+    }
+  }
+  if (str.size() > run_start) {
+    writer.Write(str.data() + run_start, str.size() - run_start);
+  }
+  writer.WriteChar('"');
+}
+
+static void dumpAllocationProfileAsJSON(UvFileWriter& writer, Node* node) {
+  writer.Write(R"({"name":)");
+  WriteJsonString(writer, node->name);
+  writer.Write(R"(,"scriptName":)");
+  WriteJsonString(writer, node->script_name);
+  char header_buf[128];
+  int header_len = snprintf(
+      header_buf,
+      sizeof(header_buf),
+      R"(,"scriptId":%d,"lineNumber":%d,"columnNumber":%d,"children":[)",
       node->script_id,
       node->line_number,
       node->column_number);
+  if (header_len > 0) {
+    writer.Write(header_buf,
+                 std::min<size_t>(static_cast<size_t>(header_len),
+                                  sizeof(header_buf) - 1));
+  }
 
   bool first = true;
   for (auto& child : node->children) {
     if (!first) {
-      (void)fputs(",", file);
+      writer.WriteChar(',');
     } else {
       first = false;
     }
-    dumpAllocationProfileAsJSON(file, child.get());
+    dumpAllocationProfileAsJSON(writer, child.get());
   }
-  (void)fprintf(file, R"(],"allocations":[)");
+  writer.Write(R"(],"allocations":[)");
   first = true;
-  for (auto& allocation : node->allocations) {
-    (void)fprintf(file,
-                  R"(%s{"sizeBytes":%zu,"count":%d})",
-                  first ? "" : ",",
-                  allocation.size,
-                  allocation.count);
+  for (const auto& allocation : node->allocations) {
+    if (allocation.count == 0) {
+      continue;
+    }
+    char alloc_buf[96];
+    int alloc_len = snprintf(alloc_buf,
+                             sizeof(alloc_buf),
+                             R"(%s{"sizeBytes":%zu,"count":%u})",
+                             first ? "" : ",",
+                             allocation.size,
+                             allocation.count);
+    if (alloc_len > 0) {
+      writer.Write(alloc_buf,
+                   std::min<size_t>(static_cast<size_t>(alloc_len),
+                                    sizeof(alloc_buf) - 1));
+    }
     first = false;
   }
-  (void)fputs("]}", file);
+  writer.Write("]}");
 }
 
 static void OnExit(uv_process_t* req, int64_t, int) {
@@ -125,7 +267,7 @@ static void CloseLoop(uv_loop_t& loop) {
   }
 }
 
-static int CreateTempFile(uv_loop_t& loop, std::string& filepath) {
+static uv_file CreateTempFile(uv_loop_t& loop, std::string& filepath) {
   char buf[PATH_MAX];
   size_t sz = sizeof(buf);
   int r;
@@ -135,50 +277,32 @@ static int CreateTempFile(uv_loop_t& loop, std::string& filepath) {
     return -1;
   }
 
-#if defined(__linux__) || defined(__APPLE__)
-  filepath = std::string{buf, sz} + "/heap_profile_XXXXXX";
-  int fd = mkstemp(&filepath[0]);
+  std::string tpl(buf, sz);
+  if (!tpl.empty() && tpl.back() != '/' && tpl.back() != '\\') {
+    tpl.push_back('/');
+  }
+  tpl += "heap_profile_XXXXXX";
+
+  uv_fs_t fs_req{};
+  uv_file fd = uv_fs_mkstemp(&loop, &fs_req, tpl.c_str(), nullptr);
   if (fd < 0) {
-    (void)fprintf(stderr,
-                  "Failed to create temp file %s : %s\n",
-                  filepath.c_str(),
-                  uv_strerror(uv_translate_sys_error(errno)));
+    (void)fprintf(stderr, "Failed to create temp file: %s\n", uv_strerror(fd));
+    uv_fs_req_cleanup(&fs_req);
     return -1;
   }
-  return fd;
-#else
-  // Use custom implementation of mkstemp() for Windows
-  // uv_fs_mkstemp() is not used because it fails unexpectedly on Windows
-  // (fail fast exception is raised when trying to write to the returned file
-  // descriptor)
-  const int max_tries = 3;
-  for (int i = 0; i < max_tries; ++i) {
-    filepath = std::string{buf, sz} + "/heap_profile_" +
-               std::to_string(
-                   std::chrono::system_clock::now().time_since_epoch().count());
-    uv_fs_t fs_req{};
-    int fd = uv_fs_open(&loop,
-                        &fs_req,
-                        filepath.c_str(),
-                        UV_FS_O_CREAT | UV_FS_O_EXCL | UV_FS_O_WRONLY,
-                        0600,
-                        nullptr);
-    uv_fs_req_cleanup(&fs_req);
-    if (fd >= 0) {
-      return r;
-    }
-    if (fd != UV_EEXIST) {
-      fprintf(stderr, "Failed to create temp file: %s\n", uv_strerror(fd));
-      return -1;
-    }
+  if (fs_req.path) {
+    filepath = fs_req.path;
   }
-  return -1;
-#endif
+  uv_fs_req_cleanup(&fs_req);
+  return fd;
 }
 
 static void ExportProfile(HeapProfilerState& state) {
   const int64_t timeoutMs = 15000;
   uv_loop_t loop;
+  // Keep handles alive until CloseLoop(loop) finishes walking/closing them.
+  uv_process_t child_req{};
+  uv_timer_t timer{};
   int r;
 
   if ((r = uv_loop_init(&loop)) != 0) {
@@ -192,13 +316,29 @@ static void ExportProfile(HeapProfilerState& state) {
   };
 
   std::string filepath;
-  int fd;
-  if ((fd = CreateTempFile(loop, filepath)) < 0) {
+  uv_file fd = CreateTempFile(loop, filepath);
+  if (fd < 0) {
     return;
   }
-  FILE* file = fdopen(fd, "w");
-  dumpAllocationProfileAsJSON(file, state.profile.get());
-  (void)fclose(file);
+  defer {
+    uv_fs_t fs_req{};
+    uv_fs_unlink(&loop, &fs_req, filepath.c_str(), nullptr);
+    uv_fs_req_cleanup(&fs_req);
+  };
+  bool write_ok = false;
+  {
+    UvFileWriter writer(&loop, fd);
+    dumpAllocationProfileAsJSON(writer, state.profile.get());
+    write_ok = writer.Flush();
+  }
+  {
+    uv_fs_t close_req{};
+    uv_fs_close(&loop, &close_req, fd, nullptr);
+    uv_fs_req_cleanup(&close_req);
+  }
+  if (!write_ok) {
+    return;
+  }
   std::vector<char*> args;
   args.reserve(state.export_command.size() + 2);
   for (auto& arg : state.export_command) {
@@ -219,8 +359,6 @@ static void ExportProfile(HeapProfilerState& state) {
   child_stdio[2].data.fd = 2;
   options.stdio = child_stdio;
   options.stdio_count = 3;
-  uv_process_t child_req;
-  uv_timer_t timer;
   timer.data = &child_req;
   child_req.data = &timer;
 
@@ -235,25 +373,20 @@ static void ExportProfile(HeapProfilerState& state) {
   }
   if ((r = uv_timer_init(&loop, &timer)) != 0) {
     (void)fprintf(stderr, "Failed to init timer: %s\n", uv_strerror(r));
-    return;
-  }
-  if ((r = uv_timer_start(
-           &timer,
-           [](uv_timer_t* handle) {
-             uv_process_kill(reinterpret_cast<uv_process_t*>(handle->data),
-                             SIGKILL);
-           },
-           timeoutMs,
-           0))) {
+    child_req.data = nullptr;
+  } else if ((r = uv_timer_start(
+                  &timer,
+                  [](uv_timer_t* handle) {
+                    uv_process_kill(
+                        reinterpret_cast<uv_process_t*>(handle->data), SIGKILL);
+                  },
+                  timeoutMs,
+                  0)) != 0) {
     (void)fprintf(stderr, "Failed to start timer: %s\n", uv_strerror(r));
-    return;
+    child_req.data = nullptr;
+    uv_close(reinterpret_cast<uv_handle_t*>(&timer), nullptr);
   }
   uv_run(&loop, UV_RUN_DEFAULT);
-
-  // Delete temp file
-  uv_fs_t fs_req{};
-  uv_fs_unlink(&loop, &fs_req, filepath.c_str(), nullptr);
-  uv_fs_req_cleanup(&fs_req);
 }
 
 // V8 only raises the limit when the returned value is strictly greater than
@@ -263,6 +396,77 @@ static size_t ExtendedHeapLimit(size_t current_heap_limit, size_t extension) {
   return extension > std::numeric_limits<size_t>::max() - current_heap_limit
              ? std::numeric_limits<size_t>::max()
              : current_heap_limit + extension;
+}
+
+static void CaptureProfile(v8::Isolate* isolate,
+                           const std::shared_ptr<HeapProfilerState>& state) {
+  // Drop the superseded capture before v8 allocates the next one.
+  state->profile.reset();
+  // GetAllocationProfile returns null when V8's sampling heap profiler isn't
+  // running (for instance if an external caller stopped it while this callback
+  // remained installed).
+  std::unique_ptr<v8::AllocationProfile> profile{
+      isolate->GetHeapProfiler()->GetAllocationProfile()};
+  if (!profile) {
+    (void)fprintf(stderr,
+                  "NearHeapLimit: heap profiler is not enabled, no allocation "
+                  "profile to report\n");
+    return;
+  }
+
+#if NODE_MAJOR_VERSION >= 26
+  const auto& samples = profile->GetSamples();
+  if (state->pruner.IsActive()) {
+    if (!state->callback.IsEmpty()) {
+      // Build 4-field allocation stats without mutating the pruner's watermark
+      // or pruning inside NearHeapLimit; if the process survives, those alloc_*
+      // samples intentionally appear again in the next regular heap.profile().
+      // Stderr dump and JSON export still use only the live count field.
+      const auto stats = state->pruner.BuildStatsReadOnly(samples);
+      state->profile = TranslateAllocationProfileToCpp(
+          profile->GetRootNode(), &stats, /*with_allocation_stats=*/true);
+    } else {
+      const auto live_stats = BuildAllocationStatsByNodeId(
+          samples, nullptr, nullptr, /*live_only=*/true);
+      state->profile = TranslateAllocationProfileToCpp(
+          profile->GetRootNode(), &live_stats, /*with_allocation_stats=*/false);
+    }
+  } else {
+    const bool has_dead = std::any_of(samples.begin(),
+                                      samples.end(),
+                                      [](const auto& s) { return !s.is_live; });
+    if (has_dead) {
+      // Foreign sampler retained dead samples in node->allocations; derive
+      // live-only counts from GetSamples().
+      const auto live_stats = BuildAllocationStatsByNodeId(
+          samples, nullptr, nullptr, /*live_only=*/true);
+      state->profile = TranslateAllocationProfileToCpp(
+          profile->GetRootNode(), &live_stats, /*with_allocation_stats=*/false);
+    } else {
+      state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
+    }
+  }
+#else
+  state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
+#endif
+
+  if (state->dumpProfileOnStderr) {
+    dumpAllocationProfile(stderr, state->profile.get());
+  }
+  if (!state->export_command.empty()) {
+    ExportProfile(*state);
+  }
+
+  if (state->callback.IsEmpty()) {
+    state->profile.reset();
+    return;
+  }
+  if (state->callbackMode & kInterruptCallback) {
+    isolate->RequestInterrupt(InterruptCallback, nullptr);
+  }
+  if (state->callbackMode & kAsyncCallback) {
+    uv_async_send(state->async);
+  }
 }
 
 size_t NearHeapLimit(void* data,
@@ -344,58 +548,8 @@ size_t NearHeapLimit(void* data,
           stats.object_count());
     }
   }
-  // GetAllocationProfile returns null when V8's sampling heap profiler isn't
-  // running (for instance if an external caller stopped it while this callback
-  // remained installed). The heap-limit bookkeeping below still has to run, so
-  // skip only the profile-dependent work.
-  std::unique_ptr<v8::AllocationProfile> profile{
-      isolate->GetHeapProfiler()->GetAllocationProfile()};
-  if (profile) {
-#if NODE_MAJOR_VERSION >= 26
-    const auto& samples = profile->GetSamples();
-    const bool has_dead = std::any_of(samples.begin(),
-                                      samples.end(),
-                                      [](const auto& s) { return !s.is_live; });
-    if (has_dead) {
-      // V8 retained dead samples in node->allocations; derive live-only counts
-      // from GetSamples() without mutating the pruner's watermark or pruning
-      // inside NearHeapLimit.
-      const auto live_stats = BuildAllocationStatsByNodeId(
-          samples, nullptr, nullptr, /*live_only=*/true);
-      state->profile =
-          TranslateAllocationProfileToCpp(profile->GetRootNode(), &live_stats);
-    } else {
-      state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
-    }
-#else
-    state->profile = TranslateAllocationProfileToCpp(profile->GetRootNode());
-#endif
-    if (state->dumpProfileOnStderr) {
-      dumpAllocationProfile(stderr, state->profile.get());
-    }
-
-    if (!state->export_command.empty()) {
-      ExportProfile(*state);
-    }
-
-    if (!state->callback.IsEmpty()) {
-      if (state->callbackMode & kInterruptCallback) {
-        isolate->RequestInterrupt(InterruptCallback, nullptr);
-      }
-      if (state->callbackMode & kAsyncCallback) {
-        uv_async_send(state->async);
-      }
-    } else {
-      state->profile.reset();
-    }
-  } else {
-    // Drop any profile retained from an earlier invocation: it is stale, and
-    // nothing below is going to consume or replace it.
-    state->profile.reset();
-    (void)fprintf(stderr,
-                  "NearHeapLimit: heap profiler is not enabled, no allocation "
-                  "profile to report\n");
-  }
+  // Capture now; the event loop may never run. insideCallback guards re-entry.
+  CaptureProfile(isolate, state);
 
   if (!state->isMainThread) {
     // In worker thread, OOM is not fatal to the whole process and will only
@@ -457,12 +611,13 @@ NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
 
   // Reuse existing state if present so sample_interval/allocations set by
   // StartSamplingHeapProfiler survive. Only OOM-owned fields are reset below.
-  // callbackInstalled is intentionally left alone —
-  // InstallNearHeapLimitCallback below is idempotent.
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
   if (!state) {
     state = std::make_shared<HeapProfilerState>(isolate);
   }
+
+  // Uninstall while reconfiguring: a hit here would see a half-applied config.
+  state->UninstallNearHeapLimitCallback();
 
   state->current_heap_extension_count = 0;
   state->automatic_heap_extension_size.reset();
@@ -476,7 +631,6 @@ NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
   state->callbackMode = info[5].As<v8::Integer>()->Value();
   state->isMainThread = info[6].As<v8::Boolean>()->Value();
   state->automatic_heap_extension = info[7].As<v8::Boolean>()->Value();
-  state->InstallNearHeapLimitCallback();
   if (!info[4]->IsNullOrUndefined() && state->callbackMode != kNoCallback) {
     state->callback.Reset(Nan::To<v8::Function>(info[4]).ToLocalChecked());
   }
@@ -493,6 +647,7 @@ NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
   if (!state->callback.IsEmpty() && (state->callbackMode & kAsyncCallback)) {
     state->RegisterAsyncCallback();
   }
+  state->InstallNearHeapLimitCallback();
 }
 
 void InterruptCallback(v8::Isolate* isolate, void* data) {
@@ -503,12 +658,13 @@ void InterruptCallback(v8::Isolate* isolate, void* data) {
   if (!state || !state->profile) {
     return;
   }
+  // Own it first: translating and the callback can re-enter NearHeapLimit.
+  auto profile = std::move(state->profile);
+
   v8::Local<v8::Value> argv[1] = {
-      dd::TranslateAllocationProfile(state->profile.get())};
+      dd::TranslateAllocationProfile(profile.get())};
   Nan::AsyncResource resource("NearHeapLimit");
   state->callback.Call(1, argv, &resource);
-  // Release the retained native profile once the callback has been invoked.
-  state->profile.reset();
 }
 
 void AsyncCallback(uv_async_t* handle) {
