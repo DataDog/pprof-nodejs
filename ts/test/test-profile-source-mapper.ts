@@ -842,9 +842,9 @@ describe('ProfileSourceMapper', () => {
     ['basic', 2, map('partial.ts', undefined, 'AAAA;AKAA')],
   ] as const;
   for (const [kind, invalidLine, content] of brokenMaps) {
-    it(`falls back for all positions when a cached ${kind} map fails to decode`, async () => {
+    it(`falls back for all positions and caches the failure when a ${kind} map fails to decode`, async () => {
       const file = write('bundle.js', '//# sourceMappingURL=broken.map\n');
-      write('broken.map', content);
+      const broken = write('broken.map', content);
       const mapper = new ProfileSourceMapper(root);
       const validSection = new PprofProfileBuilder();
       await prepare(mapper, capture([[file, 1, 1]])).visit(
@@ -869,14 +869,21 @@ describe('ProfileSourceMapper', () => {
         assert.ok(!strings.includes(path.join(root, 'partial.ts')));
       }
 
+      // The map cannot be decoded until it changes, so this mapper doesn't
+      // read it again, and doesn't look for a sidecar written later. A new
+      // mapper does.
+      const mapReads = sinon.spy(fs.promises, 'open').withArgs(broken);
       write('bundle.js.map', map('fallback.ts', undefined, 'AAAA;AAAA;AAAA'));
-      const fallback = await buildMappedProfile(
-        mapper,
-        capture([
-          [file, 1, 1],
-          [file, invalidLine, 1],
-        ]),
+      const lines = capture([
+        [file, 1, 1],
+        [file, invalidLine, 1],
+      ]);
+      const cached = await buildMappedProfile(mapper, lines);
+      assert.ok(
+        !cached.stringTable.strings.includes(path.join(root, 'fallback.ts')),
       );
+      assert.equal(mapReads.callCount, 0);
+      const fallback = await buildMappedProfile(root, lines);
       assert.ok(
         fallback.stringTable.strings.includes(path.join(root, 'fallback.ts')),
       );

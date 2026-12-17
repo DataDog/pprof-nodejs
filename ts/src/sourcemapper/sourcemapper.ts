@@ -1136,6 +1136,10 @@ export async function lookupMapGroup(
   {file, positions, debug}: MapLookupRequest,
   maxBytes?: number,
 ): Promise<MapLookupResult | typeof USE_WORKER> {
+  // Results are cached unless a failure can be transient. A failure to read a
+  // file can be; a map that cannot be parsed or decoded stays that way until
+  // the file changes, so retrying it on every capture would only repeat the
+  // work.
   let missingMapFile = false;
   let cacheable = true;
   try {
@@ -1144,8 +1148,9 @@ export async function lookupMapGroup(
     if (url !== undefined) {
       const declared = await readDeclaredMap(file, url, maxBytes);
       if (declared === USE_WORKER) return USE_WORKER;
+      // A malformed data: URL is not a map.
       if (declared === undefined) {
-        cacheable = false;
+        // Nothing to do; fall back to the sidecar.
       } else if ('missingMapFile' in declared) {
         missingMapFile = true;
         cacheable = declared.definitive;
@@ -1161,7 +1166,7 @@ export async function lookupMapGroup(
       }
     }
   } catch (error) {
-    cacheable = false;
+    cacheable = isContentError(error);
     logger.debug(() => `Failed to use sourceMappingURL for ${file}: ${error}`);
   }
 
@@ -1182,6 +1187,7 @@ export async function lookupMapGroup(
     }
   } catch (error) {
     cacheable &&=
+      isContentError(error) ||
       isMissingFileError(error) ||
       (isErrnoException(error) && error.code === 'ELOOP');
     if (!isNonFatalError(error)) {
@@ -1313,6 +1319,14 @@ function markMissingMap(
 
 function isErrnoException(e: unknown): e is NodeJS.ErrnoException {
   return e instanceof Error && 'code' in e;
+}
+
+/**
+ * Whether an error is about the content of a map, e.g. invalid JSON or
+ * mappings, rather than a failure to read a file, which has an error code.
+ */
+function isContentError(error: unknown): boolean {
+  return !isErrnoException(error);
 }
 
 function isMissingFileError(error: unknown): boolean {
