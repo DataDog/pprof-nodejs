@@ -20,7 +20,6 @@
 // code to generated code.
 
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {promisify} from 'node:util';
 import {Worker} from 'node:worker_threads';
 
 import * as fs from 'fs';
@@ -122,7 +121,6 @@ interface MapWorkerBatch {
 }
 
 const readFile = fs.promises.readFile;
-const loaderRealpath = promisify(fs.realpath);
 
 const CONCURRENCY = 10;
 
@@ -165,32 +163,18 @@ function relativeWithinRoot(root: string, file: string): string | undefined {
   return file === root ? '' : undefined;
 }
 
-async function matchesRootAlias(
-  approved: string,
-  requested: string,
-  root: string,
-): Promise<boolean> {
-  if ((await fs.promises.realpath(requested)) !== root) return false;
-  if (approved === root) return (await loaderRealpath(requested)) === requested;
-
-  // An explicitly approved root may itself be a junction or symlink.
-  const [expected, actual] = await Promise.all([
-    fs.promises.lstat(approved, {bigint: true}),
-    fs.promises.lstat(requested, {bigint: true}),
-  ]);
+/** Whether `file` is spelled under `root`, ignoring case. */
+function isSpelledUnder(root: string, file: string): boolean {
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
   return (
-    actual.ino !== 0n &&
-    actual.dev === expected.dev &&
-    actual.ino === expected.ino
+    file.length > prefix.length &&
+    file.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
   );
 }
 
-async function resolveMapRoot(
-  root: string,
-  realpath: (file: string) => Promise<string>,
-): Promise<string | undefined> {
+async function resolveMapRoot(root: string): Promise<string | undefined> {
   try {
-    return await realpath(root);
+    return await fs.promises.realpath(root);
   } catch (error) {
     logger.debug(() => `Failed to resolve source map root ${root}: ${error}`);
     return undefined;
@@ -842,11 +826,6 @@ const MISSING_MAP: SourceLocation = {missingMapFile: true};
 let activeResolutions = 0;
 let mapWorkerBatch: MapWorkerBatch | undefined;
 
-interface RootLookups {
-  real?: Promise<string | undefined>;
-  loader?: Promise<string | undefined>;
-}
-
 /** Resolves positions for a single run without keeping decoded maps. */
 export class OnDemandSourceMapper {
   readonly #root: string;
@@ -855,7 +834,7 @@ export class OnDemandSourceMapper {
   readonly #cache = new Map<string, {location: SourceLocation; size: number}>();
   readonly #pending = new Map<string, Promise<void>>();
   #cachedText = 0;
-  #rootLookups: RootLookups = {};
+  #realRoot: Promise<string | undefined> | undefined;
 
   constructor(searchDir: string, debug: boolean) {
     this.#root = path.resolve(searchDir);
@@ -883,6 +862,10 @@ export class OnDemandSourceMapper {
     }
     if (byFile.size === 0) return resolved;
 
+    // Overlapping captures share one resolution of the search directory.
+    const root = await this.#resolveRoot();
+    if (root === undefined || root.startsWith('/proc/')) return resolved;
+
     // A map can fail on a single requested position. When a file has a
     // cache miss, resolve its whole group so fallback applies to every frame.
     for (let index = 0; index < keys.length; index++) {
@@ -893,11 +876,10 @@ export class OnDemandSourceMapper {
       indices.push(index);
     }
 
-    const roots = this.#rootLookups;
     activeResolutions++;
     try {
       await forEachConcurrent(byFile.entries(), ([file, indices]) =>
-        this.#resolveGroup(file, frames, indices, keys, resolved, roots),
+        this.#resolveGroup(file, frames, indices, keys, resolved, root),
       );
     } finally {
       // The WASM heap remains allocated until the worker exits.
@@ -914,7 +896,7 @@ export class OnDemandSourceMapper {
     indices: number[],
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
-    roots: RootLookups,
+    root: string,
   ): Promise<void> {
     for (;;) {
       const absent = this.#cache.get(file);
@@ -943,7 +925,7 @@ export class OnDemandSourceMapper {
       indices,
       keys,
       resolved,
-      roots,
+      root,
     );
     this.#pending.set(file, pending);
     try {
@@ -959,9 +941,9 @@ export class OnDemandSourceMapper {
     indices: number[],
     keys: string[],
     resolved: Array<SourceLocation | undefined>,
-    roots: RootLookups,
+    root: string,
   ): Promise<void> {
-    const script = await this.#scriptPath(file, roots);
+    const script = await this.#scriptPath(file, root);
     if (script === undefined) return;
 
     const request = {
@@ -1018,101 +1000,52 @@ export class OnDemandSourceMapper {
     this.#cachedText += size;
   }
 
-  #forgetFailedRoot(roots: RootLookups, key: keyof RootLookups): void {
-    if (this.#rootLookups === roots) {
-      // Captures already using this lookup share its result.
-      this.#rootLookups = {...roots, [key]: undefined};
-    }
+  /**
+   * Resolves the real path of the search directory. Lookups in progress share
+   * one resolution; after a failure, the next lookup tries again.
+   */
+  #resolveRoot(): Promise<string | undefined> {
+    const lookup = (this.#realRoot ??= resolveMapRoot(this.#root));
+    return lookup.then(root => {
+      if (root === undefined && this.#realRoot === lookup) {
+        this.#realRoot = undefined;
+      }
+      return root;
+    });
   }
 
-  async #scriptPath(
-    file: string,
-    roots: RootLookups,
-  ): Promise<string | undefined> {
-    if (
-      file.startsWith('/proc/') ||
-      (!SCRIPT_PATTERN.test(file) && !SCRIPT_PATTERN.test(file.toLowerCase()))
-    ) {
+  /**
+   * The path to read a sampled script from, if its map may be read: the real
+   * path of the script has to be within the real search directory `root`,
+   * outside the directories the eager directory walk skips, and name a
+   * script. This also keeps a `//# sourceURL` that names any file from
+   * causing a read outside the search directory.
+   *
+   * A sampled path spelled under the search directory as given, in any case,
+   * is read under it, with the real names below it. Relative map URLs then
+   * resolve, and mapped locations are reported, as for the scripts the eager
+   * directory walk finds, e.g. through a symlinked release directory. Other
+   * sampled paths, e.g. ones Node.js resolved to their real path, are read at
+   * their real path. Either path is the same file, as the real path is
+   * checked.
+   */
+  async #scriptPath(file: string, root: string): Promise<string | undefined> {
+    if (file.startsWith('/proc/') || !SCRIPT_PATTERN.test(file.toLowerCase())) {
       return undefined;
     }
-
     try {
-      const root = await (roots.real ??= resolveMapRoot(
-        this.#root,
-        fs.promises.realpath,
-      ));
-      if (root === undefined || root.startsWith('/proc/')) {
-        if (root === undefined) {
-          this.#forgetFailedRoot(roots, 'real');
-        }
-        return undefined;
-      }
-      let mapRoot = this.#root;
-      let relative = relativeWithinRoot(mapRoot, file);
-      let loaderRoot: string | undefined;
-      if (relative === undefined && root !== this.#root) {
-        mapRoot = root;
-        relative = relativeWithinRoot(root, file);
-        if (relative === undefined && process.platform === 'win32') {
-          // Node's loader can keep DOS short names when it resolves junctions.
-          loaderRoot = await (roots.loader ??= resolveMapRoot(
-            this.#root,
-            loaderRealpath,
-          ));
-          if (loaderRoot !== undefined) {
-            mapRoot = loaderRoot;
-            relative = relativeWithinRoot(loaderRoot, file);
-          } else {
-            this.#forgetFailedRoot(roots, 'loader');
-          }
-        }
-      }
-      let script = file;
-      if (relative === undefined) {
-        const fileParts = file.split(path.sep);
-        const approvedRoots = new Set([root, this.#root, loaderRoot]);
-        for (const approved of approvedRoots) {
-          if (approved === undefined) continue;
-          const trailingSeparator = approved.endsWith(path.sep) ? path.sep : '';
-          const depth =
-            approved.split(path.sep).length - trailingSeparator.length;
-          const requested =
-            fileParts.slice(0, depth).join(path.sep) + trailingSeparator;
-          if (
-            requested.toLowerCase() === approved.toLowerCase() &&
-            (await matchesRootAlias(approved, requested, root))
-          ) {
-            relative = fileParts.slice(depth).join(path.sep);
-            mapRoot = approved;
-            script = path.join(mapRoot, relative);
-            break;
-          }
-        }
-      }
+      const realFile = await fs.promises.realpath(file);
+      const relative = relativeWithinRoot(root, realFile);
       if (
         relative === undefined ||
+        !SCRIPT_PATTERN.test(realFile) ||
         relative.split(path.sep).some(name => !includeDirectory(root, name))
       ) {
         return undefined;
       }
-      // Walking the source tree ignores symlink entries. A sampled path must
-      // not cause a read of a script that the directory walk would skip.
-      const realFile = await fs.promises.realpath(file);
-      if (!SCRIPT_PATTERN.test(realFile)) return undefined;
-      const expectedFile = path.join(root, relative);
-      if (realFile !== expectedFile) {
-        const canonical = relativeWithinRoot(root, realFile);
-        if (
-          canonical === undefined ||
-          canonical
-            .split(path.sep)
-            .some(name => !includeDirectory(root, name)) ||
-          (await loaderRealpath(expectedFile)) !== expectedFile
-        ) {
-          return undefined;
-        }
-        script = path.join(mapRoot, canonical);
-      }
+      const script = isSpelledUnder(this.#root, file)
+        ? path.join(this.#root, relative)
+        : realFile;
       return (await fs.promises.stat(script)).isFile() ? script : undefined;
     } catch (error) {
       if (!isNonFatalError(error)) {

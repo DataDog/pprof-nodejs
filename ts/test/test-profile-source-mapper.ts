@@ -490,8 +490,10 @@ describe('ProfileSourceMapper', () => {
     assert.ok(output.stringTable.strings.includes(alias));
   });
 
+  // A directory whose name folds to the root's is outside the root. A
+  // symlink to the root is not: its scripts' real paths are within it.
   for (const kind of ['directory', 'symlink']) {
-    it(`excludes a distinct ${kind} with the same folded name as the root`, async function () {
+    it(`handles a distinct ${kind} with the same folded name as the root`, async function () {
       const file = write(
         'Allowed/app.cjs',
         '//# sourceMappingURL=app.cjs.map\n',
@@ -515,8 +517,13 @@ describe('ProfileSourceMapper', () => {
         capture([[input, 1, 1]]),
       );
 
-      assert.equal(reads.callCount, 0);
-      assert.ok(output.stringTable.strings.includes(input));
+      const strings = output.stringTable.strings;
+      if (kind === 'symlink') {
+        assert.ok(strings.includes(path.join(approved, 'allowed.ts')));
+      } else {
+        assert.equal(reads.callCount, 0);
+        assert.ok(strings.includes(input));
+      }
     });
   }
 
@@ -589,6 +596,9 @@ describe('ProfileSourceMapper', () => {
       heap.stop();
     }
 
+    // A script reached through a symlinked directory within the search
+    // directory is read at its real path, where the eager directory walk
+    // finds it. One in an excluded directory is not read.
     const reads = sinon.spy(fs.promises, 'open');
     const output = new PprofProfileBuilder();
     await prepare(
@@ -598,7 +608,9 @@ describe('ProfileSourceMapper', () => {
         [excluded, 1, 2],
       ]),
     ).visit(output.visitor());
-    assert.equal(reads.callCount, 0);
+    assert.equal(reads.withArgs(fs.realpathSync(target)).callCount, 1);
+    assert.equal(reads.withArgs(excluded).callCount, 0);
+    assert.equal(reads.withArgs(fs.realpathSync(excluded)).callCount, 0);
   });
 
   for (const kind of [

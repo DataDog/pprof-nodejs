@@ -122,8 +122,8 @@ can use more memory.
 Reuse one `ProfileSourceMapper` for the application directory during a
 profiling run, and pass it as the `sourceMapper` of `time.stopAndCapture()` or
 `heap.capture()`. Visiting the capture then reads source maps for the scripts
-in its sampled stacks inside that directory, and skips `node_modules`, `.git`,
-and symlink entries. It tries the script's `sourceMappingURL` first, then a
+in its sampled stacks whose real path is inside that directory, outside
+`node_modules` and `.git`. It tries the script's `sourceMappingURL` first, then a
 sidecar named for the script (for example, `app.js.map`). Use
 `SourceMapper.loadDirectory()` for discovery by a map's `file` field.
 
