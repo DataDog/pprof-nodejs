@@ -976,6 +976,28 @@ describe('ProfileSourceMapper', () => {
     assert.equal(scriptReads.callCount, 4);
   });
 
+  it('evicts the least recently used positions first', async () => {
+    const files = ['first', 'second', 'third'].map(name => {
+      write(`${name}.js.map`, map(`${name}${'source'.repeat(60_000)}.ts`));
+      return write(`${name}.js`, `//# sourceMappingURL=${name}.js.map\n`);
+    });
+    const [first, second, third] = files;
+    const scriptReads = sinon
+      .spy(fs.promises, 'open')
+      .withArgs(sinon.match(/\.[cm]?js$/));
+    const mapper = new ProfileSourceMapper(root);
+
+    // The cache holds two of these positions. Using the first one again keeps
+    // it cached when the third one evicts the second.
+    for (const file of [first, second, first, third, first]) {
+      await buildMappedProfile(mapper, capture([[file, 1, 1]]));
+    }
+    assert.deepEqual(
+      scriptReads.getCalls().map(call => call.args[0]),
+      [first, second, third],
+    );
+  });
+
   it('preserves callback order and visitor IDs for distinct mapped frames', async () => {
     const file = write('distinct.js', '//# sourceMappingURL=distinct.js.map\n');
     write('distinct.js.map', map('distinct.ts', undefined, 'AAAA;AACA'));

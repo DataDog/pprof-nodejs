@@ -862,9 +862,9 @@ export class OnDemandSourceMapper {
       if (!isGeneratedLocation(frame) || !path.isAbsolute(frame.file)) continue;
       const key = `${frame.file.length}:${frame.file}:${frame.scriptId}:${frame.line}:${frame.column}:${frame.name?.length}:${frame.name}`;
       keys[index] = key;
-      const cached = this.#cache.get(key);
+      const cached = this.#lookup(key);
       if (cached !== undefined) {
-        resolved[index] = cached.location;
+        resolved[index] = cached;
       } else {
         const file = path.normalize(frame.file);
         if (!byFile.has(file)) byFile.set(file, []);
@@ -909,9 +909,9 @@ export class OnDemandSourceMapper {
     root: string,
   ): Promise<void> {
     for (;;) {
-      const absent = this.#cache.get(file);
+      const absent = this.#lookup(file);
       if (absent !== undefined) {
-        if (absent.location.missingMapFile) {
+        if (absent.missingMapFile) {
           markMissingMap(frames, indices, resolved);
         }
         return;
@@ -919,7 +919,7 @@ export class OnDemandSourceMapper {
 
       if (indices.every(index => this.#cache.has(keys[index]))) {
         for (const index of indices) {
-          resolved[index] = this.#cache.get(keys[index])!.location;
+          resolved[index] = this.#lookup(keys[index]);
         }
         return;
       }
@@ -994,6 +994,16 @@ export class OnDemandSourceMapper {
         );
       }
     }
+  }
+
+  /** Returns a cached location and marks it as the most recently used. */
+  #lookup(key: string): SourceLocation | undefined {
+    const entry = this.#cache.get(key);
+    if (entry === undefined) return undefined;
+    // Map iterates in insertion order, so eviction takes the entry used least recently.
+    this.#cache.delete(key);
+    this.#cache.set(key, entry);
+    return entry.location;
   }
 
   #remember(key: string, location: SourceLocation): void {
