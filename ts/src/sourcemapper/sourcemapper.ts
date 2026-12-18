@@ -830,6 +830,8 @@ async function forEachConcurrent<T>(
 }
 
 const NO_MAP: SourceLocation = {};
+/** A sampled script whose map is not read, which is not going to change. */
+const REJECTED = Symbol('rejected script');
 const MISSING_MAP: SourceLocation = {missingMapFile: true};
 let activeResolutions = 0;
 let mapWorkerBatch: MapWorkerBatch | undefined;
@@ -952,6 +954,10 @@ export class OnDemandSourceMapper {
     root: string,
   ): Promise<void> {
     const script = await this.#scriptPath(file, root);
+    if (script === REJECTED) {
+      this.#remember(file, NO_MAP);
+      return;
+    }
     if (script === undefined) return;
 
     const request = {
@@ -1033,13 +1039,20 @@ export class OnDemandSourceMapper {
    * is read under it, with the real names below it. Relative map URLs then
    * resolve, and mapped locations are reported, as for the scripts the eager
    * directory walk finds, e.g. through a symlinked release directory. Other
-   * sampled paths, e.g. ones Node.js resolved to their real path, are read at
-   * their real path. Either path is the same file, as the real path is
-   * checked.
+   * sampled paths, e.g. ones Node.js resolved to their real path, are read as
+   * sampled, so mapped locations keep their spelling (e.g. Windows short
+   * names). Either path is the same file, as the real path is checked.
+   *
+   * @returns REJECTED if the script's map is not to be read, and that is not
+   * going to change, so the caller can remember it; undefined if the check
+   * failed and can be retried.
    */
-  async #scriptPath(file: string, root: string): Promise<string | undefined> {
+  async #scriptPath(
+    file: string,
+    root: string,
+  ): Promise<string | typeof REJECTED | undefined> {
     if (file.startsWith('/proc/') || !SCRIPT_PATTERN.test(file.toLowerCase())) {
-      return undefined;
+      return REJECTED;
     }
     try {
       const realFile = await fs.promises.realpath(file);
@@ -1049,17 +1062,20 @@ export class OnDemandSourceMapper {
         !SCRIPT_PATTERN.test(realFile) ||
         relative.split(path.sep).some(name => !includeDirectory(root, name))
       ) {
-        return undefined;
+        return REJECTED;
       }
       const script = isSpelledUnder(this.#root, file)
         ? path.join(this.#root, relative)
-        : realFile;
-      return (await fs.promises.stat(script)).isFile() ? script : undefined;
+        : file;
+      return (await fs.promises.stat(script)).isFile() ? script : REJECTED;
     } catch (error) {
       if (!isNonFatalError(error)) {
         logger.debug(
           () => `Failed to check source map script ${file}: ${error}`,
         );
+      }
+      if (isMissingFileError(error) || isErrnoCode(error, 'ELOOP')) {
+        return REJECTED;
       }
     }
     return undefined;

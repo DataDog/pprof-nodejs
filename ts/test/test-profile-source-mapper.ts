@@ -597,8 +597,8 @@ describe('ProfileSourceMapper', () => {
     }
 
     // A script reached through a symlinked directory within the search
-    // directory is read at its real path, where the eager directory walk
-    // finds it. One in an excluded directory is not read.
+    // directory is read, as sampled: its real path is within it. One in an
+    // excluded directory is not read.
     const reads = sinon.spy(fs.promises, 'open');
     const output = new PprofProfileBuilder();
     await prepare(
@@ -608,7 +608,7 @@ describe('ProfileSourceMapper', () => {
         [excluded, 1, 2],
       ]),
     ).visit(output.visitor());
-    assert.equal(reads.withArgs(fs.realpathSync(target)).callCount, 1);
+    assert.equal(reads.withArgs(path.join(child, 'linked.cjs')).callCount, 1);
     assert.equal(reads.withArgs(excluded).callCount, 0);
     assert.equal(reads.withArgs(fs.realpathSync(excluded)).callCount, 0);
   });
@@ -907,6 +907,31 @@ describe('ProfileSourceMapper', () => {
       assert.deepEqual(repeated, validSection.build());
     });
   }
+
+  it('remembers scripts whose maps it does not read', async () => {
+    const excluded = write(
+      'node_modules/dependency/index.js',
+      '//# sourceMappingURL=index.js.map\n',
+    );
+    write('node_modules/dependency/index.js.map', map('dependency.ts'));
+    const outside = path.join(path.dirname(root), 'outside.js');
+    const files = [excluded, outside];
+    const realpath = sinon.spy(fs.promises, 'realpath');
+    const mapper = new ProfileSourceMapper(root);
+
+    for (let round = 0; round < 2; round++) {
+      const output = await buildMappedProfile(
+        mapper,
+        capture(files.map((file, index) => [file, 1, index + 1])),
+      );
+      for (const file of files) {
+        assert.ok(output.stringTable.strings.includes(file));
+      }
+    }
+    for (const file of files) {
+      assert.equal(realpath.withArgs(file).callCount, 1);
+    }
+  });
 
   it('reads an annotated sidecar once when its map is broken', async () => {
     const file = write('broken.js', '//# sourceMappingURL=broken.js.map\n');
