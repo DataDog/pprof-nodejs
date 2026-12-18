@@ -24,10 +24,11 @@ import {
 } from './profile-serializer';
 import {
   CapturedProfile,
+  CaptureOptions,
+  captureTimeProfile,
   GARBAGE_COLLECTION_FUNCTION_NAME,
   NON_JS_THREADS_FUNCTION_NAME,
   TimeProfileNormalizerOptions,
-  visitTimeProfile,
 } from './profile-normalizer';
 import {SourceMapper} from './sourcemapper/sourcemapper';
 import {
@@ -218,8 +219,8 @@ function stopAndProcess<T>(
 
 /** Options of a time profile's normalization, set when it is captured. */
 export type TimeProfileCaptureOptions = Pick<
-  TimeProfileNormalizerOptions,
-  'generateLabels' | 'samplePerContext'
+  CaptureOptions<TimeProfileNormalizerOptions>,
+  'generateLabels' | 'samplePerContext' | 'sourceMapper'
 >;
 
 /**
@@ -236,15 +237,14 @@ export function stopAndCapture(
   return stopAndProcess(restart, profile => {
     // The profiler's state, e.g. the source mapper, which a stop without
     // restart clears, is the profile's as it is captured
-    const normalizerOptions: TimeProfileNormalizerOptions = {
+    return captureTimeProfile(profile, {
       ...options,
       intervalMicros: gIntervalMicros,
-      sourceMapper: gSourceMapper,
+      // A source mapper given here, e.g. a deferred one, replaces the one the
+      // profiler was started with.
+      sourceMapper: options.sourceMapper ?? gSourceMapper,
       recomputeSamplingInterval: true,
-    };
-    return {
-      visit: visitor => visitTimeProfile(profile, visitor, normalizerOptions),
-    };
+    });
   });
 }
 

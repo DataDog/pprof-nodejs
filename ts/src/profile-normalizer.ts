@@ -26,10 +26,15 @@
  * {@link ProfileVisitor}s on top of it.
  */
 
+import {fileURLToPath} from 'node:url';
+
 import {
-  GeneratedLocation,
+  DeferredSourceMapper,
+  isDeferredSourceMapper,
+  isGeneratedLocation,
+  LocationMapper,
+  ProfilePosition,
   SourceLocation,
-  SourceMapper,
 } from './sourcemapper/sourcemapper';
 import {
   Allocation,
@@ -47,7 +52,7 @@ export const NON_JS_THREADS_FUNCTION_NAME = 'Non JS threads activity';
 export const GARBAGE_COLLECTION_FUNCTION_NAME = 'Garbage Collection';
 
 /**
- * A resolved stack frame: `file://` prefix stripped and source map applied.
+ * A resolved stack frame with file URLs converted to filesystem paths.
  */
 export interface Frame {
   /**
@@ -151,15 +156,28 @@ export interface VisitResult {
  * work, e.g. until it can yield to the event loop. The options of the
  * normalization are set when the profile is captured. Visiting doesn't change
  * the profile, so it can be visited more than once.
+ *
+ * Visiting is asynchronous so that a {@link DeferredSourceMapper} can read
+ * source maps before the profile is normalized. Without one, the visitor is
+ * called synchronously, before visit() returns.
  */
 export interface CapturedProfile {
-  visit(visitor: ProfileVisitor): VisitResult;
+  visit(visitor: ProfileVisitor): Promise<VisitResult>;
 }
+
+/** A source mapper a profile can be captured with. */
+export type CaptureSourceMapper = LocationMapper | DeferredSourceMapper;
+
+/** Normalizer options, with a source mapper that can also be deferred. */
+export type CaptureOptions<O extends {sourceMapper?: LocationMapper}> = Omit<
+  O,
+  'sourceMapper'
+> & {sourceMapper?: CaptureSourceMapper};
 
 export interface TimeProfileNormalizerOptions {
   /** Average time in microseconds between samples, as requested. */
   intervalMicros: number;
-  sourceMapper?: SourceMapper;
+  sourceMapper?: LocationMapper;
   /**
    * Recompute the sampling interval from the profile duration and total hit
    * count, bounded to [intervalMicros, 2 * intervalMicros].
@@ -183,7 +201,7 @@ export interface HeapProfileNormalizerOptions {
   /** Bytes allocated between samples. */
   intervalBytes: number;
   ignoreSamplesPath?: string;
-  sourceMapper?: SourceMapper;
+  sourceMapper?: LocationMapper;
   generateLabels?: GenerateAllocationLabelsFunction;
   /** Root was collected in allocation mode (nodes carry allocation stats). */
   allocations?: boolean;
@@ -204,21 +222,128 @@ type EmitSample = (
 type EmitSamples<T extends ProfileNode> = (node: T, emit: EmitSample) => void;
 
 /**
+ * Converts a `file://` script name, e.g. of an ES module, to a path.
+ */
+function toScriptPath(scriptName: string, cache: Map<string, string>): string {
+  if (!scriptName.startsWith('file://')) return scriptName;
+  const cached = cache.get(scriptName);
+  if (cached !== undefined) return cached;
+
+  let file = scriptName;
+  try {
+    file = fileURLToPath(scriptName);
+  } catch {
+    // V8 also accepts arbitrary script names from sourceURL.
+  }
+  cache.set(scriptName, file);
+  return file;
+}
+
+/**
+ * Identifies a node's generated position. The script ID identifies a script
+ * in V8 profiles; without one, the script name has to. The name comes last,
+ * so the key is unambiguous.
+ */
+function positionKey(node: ProfileNode, scriptName: string): string {
+  return node.scriptId !== undefined
+    ? `${node.scriptId}:${node.lineNumber}:${node.columnNumber}:${node.name}`
+    : `:${scriptName.length}:${scriptName}:${node.lineNumber}:${node.columnNumber}:${node.name}`;
+}
+
+/**
+ * Finds the distinct generated positions of the frames on sampled stacks: of
+ * the nodes that have samples and their ancestors. This is the walk of
+ * visitTree() without the stacks, the labels and the visitor, so a deferred
+ * source mapper knows which locations to resolve.
+ */
+function sampledPositions<T extends ProfileNode>(
+  root: T,
+  hasSamples: (node: T) => boolean,
+  ignoreSamplesPath?: string,
+): ProfilePosition[] {
+  const filePaths = new Map<string, string>();
+  const positions: ProfilePosition[] = [];
+  const positionIndices = new Map<string, number>();
+  const used: boolean[] = [];
+  // Visited nodes: their position (-1 if not generated), their parent, and
+  // whether they are known to be on a sampled stack.
+  const nodePositions: number[] = [];
+  const nodeParents: number[] = [];
+  const nodeSampled: boolean[] = [];
+
+  const entries = (root.children as T[]).map(node => ({node, parent: -1}));
+  while (entries.length > 0) {
+    const {node, parent} = entries.pop()!;
+    const file = toScriptPath(node.scriptName, filePaths);
+    if (ignoreSamplesPath && file.indexOf(ignoreSamplesPath) > -1) {
+      continue;
+    }
+    const self = nodeParents.length;
+    nodeParents.push(parent);
+    nodeSampled.push(false);
+    nodePositions.push(positionIndex(node, file));
+    if (hasSamples(node)) {
+      for (let n = self; n !== -1 && !nodeSampled[n]; n = nodeParents[n]) {
+        nodeSampled[n] = true;
+        if (nodePositions[n] !== -1) used[nodePositions[n]] = true;
+      }
+    }
+    for (const child of node.children as T[]) {
+      entries.push({node: child, parent: self});
+    }
+  }
+  return positions.filter((_, index) => used[index]);
+
+  function positionIndex(node: T, file: string): number {
+    const position = {
+      file,
+      line: node.lineNumber,
+      column: node.columnNumber,
+      name: node.name,
+      scriptId: node.scriptId,
+    };
+    if (!isGeneratedLocation(position)) return -1;
+    const key = positionKey(node, file);
+    let index = positionIndices.get(key);
+    if (index === undefined) {
+      index = positions.push(position) - 1;
+      positionIndices.set(key, index);
+    }
+    return index;
+  }
+}
+
+/**
+ * Visits a captured profile with its source mapper. A deferred source mapper
+ * first resolves the positions of the sampled frames, then the profile is
+ * visited with the mapper that looks them up. Otherwise, the profile is
+ * visited synchronously.
+ */
+function visitCaptured<T extends ProfileNode>(
+  root: T,
+  sourceMapper: CaptureSourceMapper | undefined,
+  hasSamples: (node: T) => boolean,
+  ignoreSamplesPath: string | undefined,
+  visit: (sourceMapper: LocationMapper | undefined) => VisitResult,
+): Promise<VisitResult> {
+  if (sourceMapper === undefined || !isDeferredSourceMapper(sourceMapper)) {
+    try {
+      return Promise.resolve(visit(sourceMapper));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+  return sourceMapper
+    .resolveLocations(sampledPositions(root, hasSamples, ignoreSamplesPath))
+    .then(visit);
+}
+
+/**
  * Profile node and the interned stack of its parent (-1 for top level nodes).
  */
 interface Entry<T extends ProfileNode> {
   node: T;
   parentStack: number;
-}
-
-function isGeneratedLocation(
-  location: SourceLocation,
-): location is GeneratedLocation {
-  return (
-    location.column !== undefined &&
-    location.line !== undefined &&
-    location.line > 0
-  );
 }
 
 /**
@@ -279,7 +404,7 @@ function visitTree<T extends ProfileNode>(
   visitor: ProfileVisitor,
   emitSamples: EmitSamples<T>,
   ignoreSamplesPath?: string,
-  sourceMapper?: SourceMapper,
+  sourceMapper?: LocationMapper,
 ): VisitResult {
   // Frames, by internal frame index: the visitor's frame ID. Indexed by the
   // raw position (before source mapping), so a repeated position skips
@@ -287,6 +412,7 @@ function visitTree<T extends ProfileNode>(
   // resolve to the same frame share it.
   const frameIndexByPosition = new Map<string, number>();
   const frameIndexByIdentity = new Map<string, number>();
+  const filePaths = new Map<string, string>();
   const frameIds: number[] = [];
   let hasMissingMapFiles = false;
 
@@ -318,10 +444,7 @@ function visitTree<T extends ProfileNode>(
     const entry = entries.pop()!;
     const node = entry.node;
 
-    // mjs files have a `file://` prefix in the scriptName -> remove it
-    const scriptName = node.scriptName.startsWith('file://')
-      ? node.scriptName.slice(7)
-      : node.scriptName;
+    const scriptName = toScriptPath(node.scriptName, filePaths);
 
     if (ignoreSamplesPath && scriptName.indexOf(ignoreSamplesPath) > -1) {
       continue;
@@ -378,16 +501,11 @@ function visitTree<T extends ProfileNode>(
   }
 
   function getFrameIndex(node: ProfileNode, scriptName: string): number {
-    // The script ID identifies a script in V8 profiles; without one, the
-    // script name has to. The name comes last, so the key is unambiguous.
-    const positionKey =
-      node.scriptId !== undefined
-        ? `${node.scriptId}:${node.lineNumber}:${node.columnNumber}:${node.name}`
-        : `:${scriptName.length}:${scriptName}:${node.lineNumber}:${node.columnNumber}:${node.name}`;
-    let index = frameIndexByPosition.get(positionKey);
+    const key = positionKey(node, scriptName);
+    let index = frameIndexByPosition.get(key);
     if (index === undefined) {
       index = resolveFrameIndex(node, scriptName);
-      frameIndexByPosition.set(positionKey, index);
+      frameIndexByPosition.set(key, index);
     }
     return index;
   }
@@ -729,4 +847,44 @@ export function visitHeapProfile(
     ignoreSamplesPath,
     sourceMapper,
   );
+}
+
+/**
+ * Captures a V8 time profile to be visited later; see {@link CapturedProfile}.
+ */
+export function captureTimeProfile(
+  prof: TimeProfile,
+  options: CaptureOptions<TimeProfileNormalizerOptions>,
+): CapturedProfile {
+  return {
+    visit: visitor =>
+      visitCaptured(
+        prof.topDownRoot,
+        options.sourceMapper,
+        node => node.hitCount > 0 || (node.contexts?.length ?? 0) > 0,
+        undefined,
+        sourceMapper =>
+          visitTimeProfile(prof, visitor, {...options, sourceMapper}),
+      ),
+  };
+}
+
+/**
+ * Captures a V8 heap profile to be visited later; see {@link CapturedProfile}.
+ */
+export function captureHeapProfile(
+  prof: AllocationProfileNode | AllocationProfileNodeWithStats,
+  options: CaptureOptions<HeapProfileNormalizerOptions>,
+): CapturedProfile {
+  return {
+    visit: visitor =>
+      visitCaptured<AllocationProfileNode | AllocationProfileNodeWithStats>(
+        prof,
+        options.sourceMapper,
+        node => node.allocations.length > 0,
+        options.ignoreSamplesPath,
+        sourceMapper =>
+          visitHeapProfile(prof, visitor, {...options, sourceMapper}),
+      ),
+  };
 }

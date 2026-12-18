@@ -20,6 +20,7 @@ import {
   HeapProfileNormalizerOptions,
   NormalizedSample,
   ProfileMetadata,
+  ProfileVisitor,
   TimeProfileNormalizerOptions,
   VisitResult,
   visitHeapProfile,
@@ -40,23 +41,50 @@ export interface NormalizedProfile extends ProfileMetadata, VisitResult {
   samples: NormalizedSample[];
 }
 
-/** Visits a profile, and collects the visit. */
-export function collect(profile: CapturedProfile): NormalizedProfile {
+/** A visitor that collects the visit, and a function that returns it. */
+function collector(): {
+  visitor: ProfileVisitor;
+  collected(result: VisitResult): NormalizedProfile;
+} {
   let metadata: ProfileMetadata | undefined;
   const frames: Frame[] = [];
   const stacks: number[][] = [];
   const samples: NormalizedSample[] = [];
-  const {hasMissingMapFiles} = profile.visit({
-    metadata: m => {
-      metadata = m;
+  return {
+    visitor: {
+      metadata: m => {
+        metadata = m;
+      },
+      frame: f => frames.push(f) - 1,
+      stack: s => stacks.push(s) - 1,
+      sample: s => {
+        samples.push(s);
+      },
     },
-    frame: f => frames.push(f) - 1,
-    stack: s => stacks.push(s) - 1,
-    sample: s => {
-      samples.push(s);
-    },
-  });
-  return {...metadata!, frames, stacks, samples, hasMissingMapFiles};
+    collected: ({hasMissingMapFiles}) => ({
+      ...metadata!,
+      frames,
+      stacks,
+      samples,
+      hasMissingMapFiles,
+    }),
+  };
+}
+
+/** Visits a profile synchronously, and collects the visit. */
+export function collect(profile: {
+  visit(visitor: ProfileVisitor): VisitResult;
+}): NormalizedProfile {
+  const {visitor, collected} = collector();
+  return collected(profile.visit(visitor));
+}
+
+/** Visits a captured profile, and collects the visit. */
+export async function collectCaptured(
+  profile: CapturedProfile,
+): Promise<NormalizedProfile> {
+  const {visitor, collected} = collector();
+  return collected(await profile.visit(visitor));
 }
 
 export function normalizeTimeProfile(
