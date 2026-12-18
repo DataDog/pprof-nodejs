@@ -303,11 +303,17 @@ function readDeclaredMap(
   jsPath: string,
   url: string,
   maxBytes: number | undefined,
+  readPaths: string[],
 ): Promise<DeclaredMapResult | typeof USE_WORKER>;
+/**
+ * @param readPaths - receives the paths of the external maps read, or tried
+ * to be read.
+ */
 async function readDeclaredMap(
   jsPath: string,
   url: string,
   maxBytes?: number,
+  readPaths: string[] = [],
 ): Promise<DeclaredMapResult | typeof USE_WORKER> {
   const dir = path.dirname(jsPath);
   if (url.startsWith('data:')) {
@@ -324,11 +330,13 @@ async function readDeclaredMap(
   const literalPath = path.resolve(dir, url);
   const decodedPath = decodedMapPath(jsPath, url);
   if (decodedPath !== undefined && decodedPath !== literalPath) {
+    readPaths.push(decodedPath);
     const map = await readExternalMap(decodedPath, maxBytes);
     if (map === USE_WORKER || !('missingMapFile' in map) || !map.definitive) {
       return map;
     }
   }
+  readPaths.push(literalPath);
   return readExternalMap(literalPath, maxBytes);
 }
 
@@ -1075,11 +1083,18 @@ export async function lookupMapGroup(
   // work.
   let missingMapFile = false;
   let cacheable = true;
+  const sidecar = file + MAP_EXT;
+  const declaredPaths: string[] = [];
   try {
     const url = await readSourceMappingURL(file, maxBytes);
     if (url === USE_WORKER) return USE_WORKER;
     if (url !== undefined) {
-      const declared = await readDeclaredMap(file, url, maxBytes);
+      const declared = await readDeclaredMap(
+        file,
+        url,
+        maxBytes,
+        declaredPaths,
+      );
       if (declared === USE_WORKER) return USE_WORKER;
       // A malformed data: URL is not a map.
       if (declared === undefined) {
@@ -1088,9 +1103,8 @@ export async function lookupMapGroup(
         missingMapFile = true;
         cacheable = declared.definitive;
       } else {
-        const map = JSON.parse(declared.content) as RawMap;
         const locations = await mapPositions(
-          map,
+          parseMap(declared.content),
           declared.mapDir,
           positions,
           debug,
@@ -1103,15 +1117,14 @@ export async function lookupMapGroup(
     logger.debug(() => `Failed to use sourceMappingURL for ${file}: ${error}`);
   }
 
-  const sidecar = file + MAP_EXT;
+  // The annotation can name the sidecar. Reading it again would fail again.
+  if (declaredPaths.includes(sidecar)) return {missingMapFile, cacheable};
   try {
     const content = await readMapFile(sidecar, maxBytes, true);
     if (content === USE_WORKER) return USE_WORKER;
     if (content !== undefined) {
-      // The source-map decoder also accepts JSON with this XSSI prefix.
-      const map = JSON.parse(content.replace(/^\)]}'[^\n]*\n/, '')) as RawMap;
       const locations = await mapPositions(
-        map,
+        parseMap(content),
         path.dirname(sidecar),
         positions,
         debug,
@@ -1122,12 +1135,17 @@ export async function lookupMapGroup(
     cacheable &&=
       isContentError(error) ||
       isMissingFileError(error) ||
-      (isErrnoException(error) && error.code === 'ELOOP');
+      isErrnoCode(error, 'ELOOP');
     if (!isNonFatalError(error)) {
       logger.debug(() => `Failed to load source map ${sidecar}: ${error}`);
     }
   }
   return {missingMapFile, cacheable};
+}
+
+function parseMap(content: string): RawMap {
+  // The source-map decoder also accepts JSON with this XSSI prefix.
+  return JSON.parse(content.replace(/^\)]}'[^\n]*\n/, '')) as RawMap;
 }
 
 async function mapPositions(
@@ -1260,6 +1278,10 @@ function isErrnoException(e: unknown): e is NodeJS.ErrnoException {
  */
 function isContentError(error: unknown): boolean {
   return !isErrnoException(error);
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return isErrnoException(error) && error.code === code;
 }
 
 function isMissingFileError(error: unknown): boolean {

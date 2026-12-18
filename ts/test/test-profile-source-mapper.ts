@@ -908,6 +908,24 @@ describe('ProfileSourceMapper', () => {
     });
   }
 
+  it('reads an annotated sidecar once when its map is broken', async () => {
+    const file = write('broken.js', '//# sourceMappingURL=broken.js.map\n');
+    const sidecar = write('broken.js.map', 'invalid JSON');
+    const reads = sinon.spy(fs.promises, 'open');
+
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
+    assert.ok(output.stringTable.strings.includes(file));
+    assert.equal(reads.withArgs(sidecar).callCount, 1);
+  });
+
+  it('maps an annotated map with an XSSI prefix', async () => {
+    const file = write('xssi.js', '//# sourceMappingURL=xssi.js.map\n');
+    write('xssi.js.map', ")]}'\n" + map('xssi.ts'));
+
+    const output = await buildMappedProfile(root, capture([[file, 1, 1]]));
+    assert.ok(output.stringTable.strings.includes(path.join(root, 'xssi.ts')));
+  });
+
   it('evicts resolved positions when their text exceeds the cache limit', async () => {
     const first = write('first.js', '//# sourceMappingURL=first.js.map\n');
     const second = write('second.js', '//# sourceMappingURL=second.js.map\n');
