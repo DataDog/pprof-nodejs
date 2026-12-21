@@ -8,10 +8,9 @@ include:
     file: 'images/templates/gitlab/build-ci-images.template.yml'
 
 variables:
-  # Image used by the benchmark jobs below. After `build-benchmark-ci-images`
-  # runs, repin this to the tag it pushed:
-  # registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-<pipeline id>
-  MICROBENCHMARKS_CI_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/benchmarking-platform:pprof-nodejs
+  # Image used by the benchmark jobs below. Tag pushed by `build-benchmark-ci-images`:
+  # https://gitlab.ddbuild.io/DataDog/apm-reliability/pprof-nodejs/-/jobs/2403478159
+  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-163232289
 
   # Image build, consumed by the included build-ci-images template. The
   # template's own `BASE_CI_IMAGE` global resolves to
