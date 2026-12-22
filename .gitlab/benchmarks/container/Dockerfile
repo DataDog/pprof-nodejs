@@ -10,10 +10,11 @@ RUN wget -O sirun.tar.gz https://github.com/DataDog/sirun/releases/download/v0.1
 RUN mkdir -p /usr/local/nvm \
     && wget -q -O - https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.3/install.sh | bash \
     && . $NVM_DIR/nvm.sh \
-    && nvm install --no-progress 16 \
     && nvm install --no-progress 18 \
     && nvm install --no-progress 20 \
     && nvm install --no-progress 22 \
     && nvm install --no-progress 24 \
+    && nvm install --no-progress 25 \
+    && nvm install --no-progress 26 \
     && nvm alias default 18 \
     && nvm use 18
