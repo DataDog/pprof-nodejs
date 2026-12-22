@@ -11,9 +11,9 @@ CANDIDATE_BRANCH=$UPSTREAM_BRANCH
 CANDIDATE_COMMIT_SHA=$UPSTREAM_COMMIT_SHA
 
 # Clone your candidate release
-git clone --branch "$CANDIDATE_BRANCH" https://github.com/DataDog/pprof-nodejs/ "$CANDIDATE_SRC" && \
-  cd "$CANDIDATE_SRC" && \
-  git checkout "$CANDIDATE_COMMIT_SHA"
+git clone --branch "$CANDIDATE_BRANCH" https://github.com/DataDog/pprof-nodejs/ "$CANDIDATE_SRC"
+cd "$CANDIDATE_SRC"
+git checkout "$CANDIDATE_COMMIT_SHA"
 
 # Run benchmarks for candidate release
 cd "$CANDIDATE_SRC/benchmark/sirun"
@@ -34,9 +34,9 @@ if [ -n "$BASELINE_BRANCH" ]; then
   BASELINE_COMMIT_DATE=$(git show -s --format=%ct "$BASELINE_COMMIT_SHA")
 
   # Clone your baseline release
-  git clone --branch "$BASELINE_BRANCH" https://github.com/DataDog/pprof-nodejs/ "$BASELINE_SRC" && \
-    cd "$BASELINE_SRC" && \
-    git checkout "$BASELINE_COMMIT_SHA"
+  git clone --branch "$BASELINE_BRANCH" https://github.com/DataDog/pprof-nodejs/ "$BASELINE_SRC"
+  cd "$BASELINE_SRC"
+  git checkout "$BASELINE_COMMIT_SHA"
 
   # Run benchmarks for baseline release
   cd "$BASELINE_SRC/benchmark/sirun"
