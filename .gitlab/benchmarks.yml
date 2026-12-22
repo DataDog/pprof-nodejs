@@ -9,8 +9,8 @@ include:
 
 variables:
   # Image used by the benchmark jobs below. Tag pushed by `build-benchmark-ci-images`:
-  # https://gitlab.ddbuild.io/DataDog/apm-reliability/pprof-nodejs/-/jobs/2403478159
-  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-163232289
+  # https://gitlab.ddbuild.io/DataDog/apm-reliability/pprof-nodejs/-/jobs/2407508187
+  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-163554671
 
   # Image build, consumed by the included build-ci-images template. The
   # template's own `BASE_CI_IMAGE` global resolves to
