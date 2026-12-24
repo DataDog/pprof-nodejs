@@ -1,9 +1,33 @@
+# The microbenchmarks CI image is built in-repo from
+# .gitlab/benchmarks/container/ via the shared benchmarking-platform template
+# (`build-benchmark-ci-images`, manual job, pins the tag in
+# MICROBENCHMARKS_CI_IMAGE).
+# @see https://github.com/DataDog/benchmarking-platform-tools/blob/main/images/templates/gitlab/build-ci-images.template.yml
+include:
+  - project: 'DataDog/benchmarking-platform-tools'
+    file: 'images/templates/gitlab/build-ci-images.template.yml'
+
 variables:
-  BASE_CI_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/benchmarking-platform:pprof-nodejs
+  # Image used by the benchmark jobs below. Tag pushed by `build-benchmark-ci-images`:
+  # https://gitlab.ddbuild.io/DataDog/apm-reliability/pprof-nodejs/-/jobs/2407508187
+  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-163554671
+
+  # Image build, consumed by the included build-ci-images template. The
+  # template's own `BASE_CI_IMAGE` global resolves to
+  # registry.ddbuild.io/ci/benchmarking-platform:pprof-nodejs-<pipeline id>.
+  BASE_CI_IMAGE_SUFFIX: pprof-nodejs-${CI_PIPELINE_ID}
+  BASE_CI_IMAGE_CONTAINER_DIR: .gitlab/benchmarks/container
+  # The container image ships the x86_64 sirun binary, so only amd64 can be
+  # built. The template's multi-arch default would build an arm64 leg that
+  # cannot run it.
+  BASE_CI_IMAGE_PLATFORM: linux/amd64
+
+build-benchmark-ci-images:
+  stage: benchmarks
 
 .benchmark_base:
   tags: ["runner:apm-k8s-tweaked-metal"]
-  image: $BASE_CI_IMAGE
+  image: $MICROBENCHMARKS_CI_IMAGE
   stage: benchmarks
   rules:
     - if: $CI_COMMIT_TAG
@@ -19,7 +43,6 @@ variables:
     FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY: "true"
   before_script:
     - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/".insteadOf "https://github.com/DataDog/"
-    - git clone --branch pprof-nodejs https://github.com/DataDog/benchmarking-platform /platform
 
 benchmarks:
   extends: .benchmark_base
@@ -27,9 +50,9 @@ benchmarks:
   timeout: 1h
   script:
     - export ARTIFACTS_DIR="$(pwd)/reports/${CI_JOB_ID}" && (mkdir -p "${ARTIFACTS_DIR}" || :)
-    - cd /platform
-    - ./steps/capture-hardware-software-info.sh
-    - ./steps/run-benchmarks.sh
+    - export PATH="$PATH:${CI_PROJECT_DIR}/.gitlab/benchmarks/steps"
+    - capture-hardware-software-info.sh
+    - run-benchmarks.sh
   parallel:
     matrix:
       - MAJOR_NODE_VERSION: 18
@@ -51,14 +74,14 @@ benchmarks-pr-comment:
       artifacts: true
   script:
     - export ARTIFACTS_DIR="$(pwd)/reports"
-    - cd /platform
+    - export PATH="$PATH:${CI_PROJECT_DIR}/.gitlab/benchmarks/steps"
     - find "$ARTIFACTS_DIR"
-    - ./steps/aggregate-results.sh
+    - aggregate-results.sh
     - find "$ARTIFACTS_DIR"
     - source "$ARTIFACTS_DIR/.env"
-    - ./steps/analyze-results.sh
-    - "./steps/upload-results-to-s3.sh || :"
-    - "./steps/post-pr-comment.sh || :"
+    - analyze-results.sh
+    - "upload-results-to-s3.sh || :"
+    - "post-pr-comment.sh || :"
   artifacts:
     name: "reports"
     paths:
