@@ -56,7 +56,6 @@
     "gts": "^7.0.0",
     "js-green-licenses": "^4.0.0",
     "mocha": "^11.8.2",
-    "nan": "^2.30.0",
     "nyc": "^18.0.0",
     "semver": "^7.8.6",
     "sinon": "^22.1.0",
@@ -78,8 +77,6 @@
   "engines": {
     "node": ">=18 <27"
   },
-  "//": "Temporary fix to make nan@2.22.2 work with Node 24",
-  "postinstall": "sed -i '' 's/^.* Holder() const.*//' ./node_modules/nan/nan_callbacks_12_inl.h",
   "overrides": {
     "nyc": {
       "brace-expansion": "^5.0.6",
