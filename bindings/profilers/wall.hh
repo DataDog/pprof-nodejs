@@ -40,12 +40,17 @@ using ContextPtr = std::shared_ptr<v8::Global<v8::Value>>;
 
 class PersistentContextPtr;
 
-class WallProfiler : public Nan::ObjectWrap {
+class WallProfiler {
  public:
   enum class CollectionMode { kNoCollect, kPassThrough, kCollectContexts };
   enum Fields { kSampleCount, kFieldCount };
 
  private:
+  v8::Global<v8::Object> handle_;
+  void Wrap(v8::Isolate* isolate, v8::Local<v8::Object> object);
+  static WallProfiler* Unwrap(v8::Local<v8::Object> object);
+  static void WeakCallback(const v8::WeakCallbackInfo<WallProfiler>& info);
+
   std::chrono::microseconds samplingPeriod_{0};
   v8::CpuProfiler* cpuProfiler_ = nullptr;
 
@@ -142,7 +147,7 @@ class WallProfiler : public Nan::ObjectWrap {
   inline bool useCPED() { return !cpedKey_.IsEmpty(); }
 
  public:
-  ~WallProfiler() override;
+  ~WallProfiler();
   /**
    * @param samplingPeriodMicros sampling interval, in microseconds
    * @param durationMicros the duration of sampling, in microseconds. This

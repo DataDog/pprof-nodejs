@@ -789,6 +789,7 @@ WallProfiler::WallProfiler(std::chrono::microseconds samplingPeriod,
 }
 
 WallProfiler::~WallProfiler() {
+  handle_.Reset();
   // Defensive: under normal use Dispose() has already cleared both of these,
   // but if a profiler is destroyed without going through Dispose we still must
   // not leave dangling pointers.
@@ -807,7 +808,7 @@ WallProfiler::~WallProfiler() {
   // While it'd be tempting to do the same "zero out internal field logic" here
   // as in otel-thread-ctx.cc's DrainLiveCtxWraps, we shouldn't. That one only
   // ever runs as an environment cleanup hook, while this can also get here from
-  // Nan::ObjectWrap's weak callback, and V8 forbids the API in a first-pass
+  // WallProfiler's weak callback, and V8 forbids the API in a first-pass
   // weak callback. The holders' internal fields therefore keep pointing at the
   // PCPs we free, but since they are only ever read back through our own
   // cpedKey_ that dies with us it is not an issue.
@@ -820,6 +821,23 @@ WallProfiler::~WallProfiler() {
     p = next;
   }
   liveContextPtrHead_ = nullptr;
+}
+
+void WallProfiler::Wrap(Isolate* isolate, Local<Object> object) {
+  SetAlignedPointerInInternalField(object, 0, this);
+  handle_.Reset(isolate, object);
+  handle_.SetWeak(this, WeakCallback, WeakCallbackType::kParameter);
+}
+
+WallProfiler* WallProfiler::Unwrap(Local<Object> object) {
+  return static_cast<WallProfiler*>(
+      GetAlignedPointerFromInternalField(*object, 0));
+}
+
+void WallProfiler::WeakCallback(const WeakCallbackInfo<WallProfiler>& info) {
+  WallProfiler* wrap = info.GetParameter();
+  wrap->handle_.Reset();
+  delete wrap;
 }
 
 void WallProfiler::Dispose(Isolate* isolate, bool removeCleanupHook) {
@@ -964,7 +982,7 @@ NAN_METHOD(WallProfiler::New) {
                                          collectAsyncId,
                                          isMainThread,
                                          cpedKey);
-    obj->Wrap(info.This());
+    obj->Wrap(isolate, info.This());
     info.GetReturnValue().Set(info.This());
   } else {
     v8::Local<v8::Value> arg = info[0];
@@ -978,8 +996,7 @@ NAN_METHOD(WallProfiler::New) {
 #undef DD_WALL_PROFILER_GET_BOOLEAN_CONFIG
 
 NAN_METHOD(WallProfiler::Start) {
-  WallProfiler* wallProfiler =
-      Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  WallProfiler* wallProfiler = Unwrap(info.This());
 
   if (info.Length() != 0) {
     return Nan::ThrowTypeError("Start must not have any arguments.");
@@ -1110,8 +1127,7 @@ NAN_METHOD(WallProfiler::Stop) {
 
   bool restart = info[0].As<Boolean>()->Value();
 
-  WallProfiler* wallProfiler =
-      Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  WallProfiler* wallProfiler = Unwrap(info.This());
 
   v8::Local<v8::Value> profile;
   auto err = wallProfiler->StopImpl(restart, profile);
@@ -1498,22 +1514,20 @@ inline Local<Object> GetPropertyHolder(const PropertyCallbackInfo<T>& info) {
 
 void WallProfiler::GetContext(Local<Name> /*property*/,
                               const PropertyCallbackInfo<Value>& info) {
-  auto profiler =
-      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
+  auto profiler = Unwrap(GetPropertyHolder(info));
   info.GetReturnValue().Set(profiler->GetContext(info.GetIsolate()));
 }
 
 void WallProfiler::SetContext(Local<Name> /*property*/,
                               Local<Value> value,
                               const PropertyCallbackInfo<void>& info) {
-  auto profiler =
-      Nan::ObjectWrap::Unwrap<WallProfiler>(GetPropertyHolder(info));
+  auto profiler = Unwrap(GetPropertyHolder(info));
   profiler->SetContext(info.GetIsolate(), value);
 }
 
 void WallProfiler::CreateContextHolder(
     const FunctionCallbackInfo<Value>& info) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  auto profiler = Unwrap(info.This());
   auto isolate = info.GetIsolate();
   if (!profiler->useCPED()) {
     isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
@@ -1526,22 +1540,22 @@ void WallProfiler::CreateContextHolder(
 }
 
 NAN_GETTER(WallProfiler::SharedArrayGetter) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  auto profiler = Unwrap(info.This());
   info.GetReturnValue().Set(profiler->jsArray_.Get(v8::Isolate::GetCurrent()));
 }
 
 NAN_GETTER(WallProfiler::GetMetrics) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  auto profiler = Unwrap(info.This());
   info.GetReturnValue().Set(profiler->GetMetrics(info.GetIsolate()));
 }
 
 NAN_METHOD(WallProfiler::V8ProfilerStuckEventLoopDetected) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  auto profiler = Unwrap(info.This());
   info.GetReturnValue().Set(profiler->v8ProfilerStuckEventLoopDetected());
 }
 
 NAN_METHOD(WallProfiler::Dispose) {
-  auto profiler = Nan::ObjectWrap::Unwrap<WallProfiler>(info.This());
+  auto profiler = Unwrap(info.This());
   // Profiler must already be stopped when this is called.
   if (profiler->started_) {
     return Nan::ThrowTypeError("Profiler is still running, stop it first.");
