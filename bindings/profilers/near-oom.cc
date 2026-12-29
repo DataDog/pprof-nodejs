@@ -21,6 +21,7 @@
 #include "heap.hh"
 #include "per-isolate-data.hh"
 #include "translate-heap-profile.hh"
+#include "v8-utils.hh"
 
 #include <algorithm>
 #include <cstring>
@@ -639,8 +640,8 @@ NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
   for (uint32_t i = 0; i < commands->Length(); ++i) {
     auto value = Nan::Get(commands, i).ToLocalChecked();
     if (value->IsString()) {
-      Nan::Utf8String arg{value};
-      state->export_command.emplace_back(*arg, arg.length());
+      state->export_command.push_back(
+          ToStdString(isolate, value.As<v8::String>()));
     }
   }
 

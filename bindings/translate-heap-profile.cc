@@ -21,9 +21,9 @@
 #include <string_view>
 #include <utility>
 
-#include <nan.h>
 #include "per-isolate-data.hh"
 #include "profile-translator.hh"
+#include "v8-utils.hh"
 
 #ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
 #error                                                                         \
@@ -163,8 +163,8 @@ class HeapProfileTranslator : ProfileTranslator {
     }
 
     return scope.Escape(CreateNode(
-        NewString(node->name.c_str()),
-        NewString(node->script_name.c_str()),
+        NewString(node->name),
+        NewString(node->script_name),
         NewInteger(node->script_id),
         NewInteger(node->line_number),
         node->column_number == 0 ? zero : NewInteger(node->column_number),
@@ -216,6 +216,7 @@ class HeapProfileTranslator : ProfileTranslator {
 };
 
 std::shared_ptr<Node> TranslateAllocationProfileToCppImpl(
+    v8::Isolate* isolate,
     v8::AllocationProfile::Node* node,
     const AllocationProfileNodeStatsMap* stats,
     bool with_allocation_stats,
@@ -224,7 +225,7 @@ std::shared_ptr<Node> TranslateAllocationProfileToCppImpl(
   children.reserve(node->children.size());
   for (auto& child : node->children) {
     auto translated = TranslateAllocationProfileToCppImpl(
-        child, stats, with_allocation_stats, false);
+        isolate, child, stats, with_allocation_stats, false);
     if (translated) {
       children.push_back(std::move(translated));
     }
@@ -271,10 +272,8 @@ std::shared_ptr<Node> TranslateAllocationProfileToCppImpl(
   new_node->line_number = node->line_number;
   new_node->column_number = node->column_number;
   new_node->script_id = node->script_id;
-  Nan::Utf8String name(node->name);
-  new_node->name.assign(*name, name.length());
-  Nan::Utf8String script_name(node->script_name);
-  new_node->script_name.assign(*script_name, script_name.length());
+  new_node->name = ToStdString(isolate, node->name);
+  new_node->script_name = ToStdString(isolate, node->script_name);
   new_node->children = std::move(children);
   new_node->allocations = std::move(allocations);
   new_node->has_allocation_stats = with_allocation_stats;
@@ -287,7 +286,7 @@ std::shared_ptr<Node> TranslateAllocationProfileToCpp(
     const AllocationProfileNodeStatsMap* stats,
     bool with_allocation_stats) {
   return TranslateAllocationProfileToCppImpl(
-      node, stats, with_allocation_stats, true);
+      v8::Isolate::GetCurrent(), node, stats, with_allocation_stats, true);
 }
 
 v8::Local<v8::Value> TranslateAllocationProfile(
