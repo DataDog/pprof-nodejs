@@ -1573,6 +1573,34 @@ describe('OOMMonitoring', () => {
     );
   });
 
+  it('should invoke the latest OOM Async JS callback after reconfiguration', async function () {
+    this.timeout(30000);
+    const {code, output} = await runOomFixture(
+      'oom-heap-limit-extension.js',
+      CONFIGURED_HEAP_EXTENSION,
+      'async-reconfigure',
+    );
+    assert.strictEqual(code, 0, output);
+    assert.ok(output.includes('NearHeapLimit(count=1)'), output);
+    assert.ok(
+      !output.includes('stale-callback-invoked'),
+      `stale callback should not run after reconfiguration\n${output}`,
+    );
+    assert.ok(
+      output.includes('near-heap-limit-async-resource:true'),
+      `expected NearHeapLimit AsyncResource hook to fire\n${output}`,
+    );
+    const match = output.match(
+      /oom-callback:([^:]+):samples=(\d+):leakInuse=(\d+):/,
+    );
+    if (!match) {
+      throw new Error(`expected oom-callback summary in output\n${output}`);
+    }
+    assert.strictEqual(match[1], 'inuse_objects,inuse_space', output);
+    assert.ok(Number(match[2]) > 0, `expected samples > 0\n${output}`);
+    assert.ok(Number(match[3]) > 0, `expected leak inuse_space > 0\n${output}`);
+  });
+
   it('should call external process upon OOM', async function () {
     // this test is very slow on some configs (asan/valgrind)
     this.timeout(20000);

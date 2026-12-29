@@ -17,6 +17,7 @@
 'use strict';
 
 import * as assert from 'assert';
+import * as asyncHooks from 'async_hooks';
 import * as v8 from 'v8';
 import {Profile} from 'pprof-format';
 
@@ -33,10 +34,12 @@ const allocations =
   mode === 'allocations-callback' ||
   mode === 'allocations-interrupt' ||
   mode === 'allocations-restart';
+const reconfigureAsync = mode === 'async-reconfigure';
 const withCallback =
   mode === 'allocations-callback' ||
   mode === 'allocations-interrupt' ||
-  mode === 'allocations-restart';
+  mode === 'allocations-restart' ||
+  reconfigureAsync;
 const useInterrupt =
   mode === 'allocations-interrupt' || mode === 'allocations-restart';
 const restartInCallback = mode === 'allocations-restart';
@@ -109,6 +112,18 @@ function deadShortLivedChurn(): number {
 }
 
 let callbackInvoked = false;
+let seenNearHeapLimitAsyncResource = false;
+if (reconfigureAsync) {
+  asyncHooks
+    .createHook({
+      init(_asyncId, type) {
+        if (type === 'NearHeapLimit') {
+          seenNearHeapLimitAsyncResource = true;
+        }
+      },
+    })
+    .enable();
+}
 heap.start(MB, 64, allocations);
 if (
   allocations &&
@@ -116,6 +131,19 @@ if (
   Number(process.versions.node.split('.')[0]) === 26
 ) {
   assert.strictEqual(usesInPlacePruner(), true);
+}
+if (reconfigureAsync) {
+  heap.monitorOutOfMemory(
+    heapLimitExtensionSize,
+    1,
+    false,
+    undefined,
+    () => {
+      console.log('stale-callback-invoked');
+      process.exit(3);
+    },
+    heap.CallbackMode.Async,
+  );
 }
 heap.monitorOutOfMemory(
   heapLimitExtensionSize,
@@ -142,6 +170,11 @@ heap.monitorOutOfMemory(
         console.log(
           `oom-callback:${sampleTypes.join(',')}:samples=${profile.sample.length}:leakInuse=${leakInuse}:leakAlloc=${leakAlloc}:deadInuse=${deadInuse}:deadAlloc=${deadAlloc}`,
         );
+        if (reconfigureAsync) {
+          console.log(
+            `near-heap-limit-async-resource:${seenNearHeapLimitAsyncResource}`,
+          );
+        }
         callbackInvoked = true;
         if (restartInCallback) {
           heap.stop();
