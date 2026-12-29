@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <nan.h>
 #include <node.h>
 #include <v8-internal.h>
 #include <v8-profiler.h>
@@ -34,6 +33,7 @@
 #include "map-get.hh"
 #include "per-isolate-data.hh"
 #include "translate-time-profile.hh"
+#include "v8-utils.hh"
 #include "wall.hh"
 
 // #if on an undefined macro is 0, which would silently drop the fast path.
@@ -867,19 +867,20 @@ void WallProfiler::Dispose(Isolate* isolate, bool removeCleanupHook) {
 #define DD_WALL_PROFILER_GET_BOOLEAN_CONFIG(name)                              \
   auto name##Value = getArg(#name);                                            \
   if (name##Value.IsEmpty() || !name##Value.ToLocalChecked()->IsBoolean()) {   \
-    return Nan::ThrowTypeError(#name " must be a boolean.");                   \
+    return ThrowTypeError(isolate, #name " must be a boolean.");               \
   }                                                                            \
   bool name = name##Value.ToLocalChecked().As<v8::Boolean>()->Value();
 // NOLINTEND(bugprone-macro-parentheses)
 
-NAN_METHOD(WallProfiler::New) {
+void WallProfiler::New(const FunctionCallbackInfo<Value>& info) {
+  auto* isolate = info.GetIsolate();
   if (info.Length() != 1 || !info[0]->IsObject()) {
-    return Nan::ThrowTypeError("WallProfiler must have one object argument.");
+    return ThrowTypeError(isolate,
+                          "WallProfiler must have one object argument.");
   }
 
   if (info.IsConstructCall()) {
     auto arg = info[0].As<v8::Object>();
-    auto isolate = info.GetIsolate();
     auto context = isolate->GetCurrentContext();
     auto getArg = [&](const char* name) {
       return arg->Get(context,
@@ -889,30 +890,31 @@ NAN_METHOD(WallProfiler::New) {
     auto intervalMicrosValue = getArg("intervalMicros");
     if (intervalMicrosValue.IsEmpty() ||
         !intervalMicrosValue.ToLocalChecked()->IsNumber()) {
-      return Nan::ThrowTypeError("intervalMicros must be a number.");
+      return ThrowTypeError(isolate, "intervalMicros must be a number.");
     }
 
     std::chrono::microseconds interval{
         intervalMicrosValue.ToLocalChecked().As<v8::Integer>()->Value()};
 
     if (interval <= std::chrono::microseconds::zero()) {
-      return Nan::ThrowTypeError("Sample rate must be positive.");
+      return ThrowTypeError(isolate, "Sample rate must be positive.");
     }
 
     auto durationMillisValue = getArg("durationMillis");
     if (durationMillisValue.IsEmpty() ||
         !durationMillisValue.ToLocalChecked()->IsNumber()) {
-      return Nan::ThrowTypeError("durationMillis must be a number.");
+      return ThrowTypeError(isolate, "durationMillis must be a number.");
     }
 
     std::chrono::milliseconds duration{
         durationMillisValue.ToLocalChecked().As<v8::Integer>()->Value()};
 
     if (duration <= std::chrono::microseconds::zero()) {
-      return Nan::ThrowTypeError("Duration must be positive.");
+      return ThrowTypeError(isolate, "Duration must be positive.");
     }
     if (duration < interval) {
-      return Nan::ThrowTypeError("Duration must not be less than sample rate.");
+      return ThrowTypeError(isolate,
+                            "Duration must not be less than sample rate.");
     }
 
     DD_WALL_PROFILER_GET_BOOLEAN_CONFIG(lineNumbers);
@@ -925,33 +927,33 @@ NAN_METHOD(WallProfiler::New) {
 
     auto cpedKey = getArg("CPEDKey").ToLocalChecked();
     if (cpedKey->IsObject() && !useCPED) {
-      return Nan::ThrowTypeError("useCPED is false but CPEDKey is specified");
+      return ThrowTypeError(isolate,
+                            "useCPED is false but CPEDKey is specified");
     }
     if (useCPED && cpedKey->IsUndefined()) {
       cpedKey = Object::New(isolate);
     }
 #if !DD_WALL_USE_CPED
     if (useCPED) {
-      return Nan::ThrowTypeError(
 #ifndef _WIN32
-          "useCPED is not supported on this Node.js version."
+      return ThrowTypeError(
+          isolate, "useCPED is not supported on this Node.js version.");
 #else
-          "useCPED is not supported on Windows."
+      return ThrowTypeError(isolate, "useCPED is not supported on Windows.");
 #endif
-      );
     }
 #endif
 
     if (withContexts && !DD_WALL_USE_SIGPROF) {
-      return Nan::ThrowTypeError("Contexts are not supported.");
+      return ThrowTypeError(isolate, "Contexts are not supported.");
     }
 
     if (collectCpuTime && !withContexts) {
-      return Nan::ThrowTypeError("Cpu time collection requires contexts.");
+      return ThrowTypeError(isolate, "Cpu time collection requires contexts.");
     }
 
     if (collectAsyncId && !withContexts) {
-      return Nan::ThrowTypeError("Async ID collection requires contexts.");
+      return ThrowTypeError(isolate, "Async ID collection requires contexts.");
     }
 
     if (lineNumbers && withContexts) {
@@ -969,8 +971,8 @@ NAN_METHOD(WallProfiler::New) {
       // function is called, therefore we don't have access either to the line
       // of the function (otherwise we could ignore line ticks and replace them
       // with single hit count for the function).
-      return Nan::ThrowTypeError(
-          "Include line option is not compatible with contexts.");
+      return ThrowTypeError(
+          isolate, "Include line option is not compatible with contexts.");
     }
 
     WallProfiler* obj = new WallProfiler(interval,
@@ -986,25 +988,29 @@ NAN_METHOD(WallProfiler::New) {
     info.GetReturnValue().Set(info.This());
   } else {
     v8::Local<v8::Value> arg = info[0];
-    v8::Local<v8::Function> cons = PerIsolateData::For(info.GetIsolate())
-                                       ->WallProfilerConstructor()
-                                       .Get(info.GetIsolate());
-    info.GetReturnValue().Set(Nan::NewInstance(cons, 1, &arg).ToLocalChecked());
+    v8::Local<v8::Function> cons =
+        PerIsolateData::For(isolate)->WallProfilerConstructor().Get(isolate);
+    v8::Local<v8::Object> instance;
+    if (cons->NewInstance(isolate->GetCurrentContext(), 1, &arg)
+            .ToLocal(&instance)) {
+      info.GetReturnValue().Set(instance);
+    }
   }
 }
 
 #undef DD_WALL_PROFILER_GET_BOOLEAN_CONFIG
 
-NAN_METHOD(WallProfiler::Start) {
+void WallProfiler::Start(const FunctionCallbackInfo<Value>& info) {
+  auto* isolate = info.GetIsolate();
   WallProfiler* wallProfiler = Unwrap(info.This());
 
   if (info.Length() != 0) {
-    return Nan::ThrowTypeError("Start must not have any arguments.");
+    return ThrowTypeError(isolate, "Start must not have any arguments.");
   }
 
   auto res = wallProfiler->StartImpl();
   if (!res.success) {
-    return Nan::ThrowTypeError(res.msg.c_str());
+    return ThrowTypeError(isolate, res.msg.c_str());
   }
 }
 
@@ -1060,7 +1066,8 @@ Result WallProfiler::StartInternal() {
   // https://github.com/nodejs/node/blob/b53c51995380b1f8d642297d848cab6010d2909c/deps/v8/src/profiler/profile-generator.h#L516
   char buf[128];
   (void)snprintf(buf, sizeof(buf), "pprof-%" PRId64, (profileIdx_++) % 2);
-  v8::Local<v8::String> title = Nan::New<String>(buf).ToLocalChecked();
+  v8::Local<v8::String> title =
+      String::NewFromUtf8(Isolate::GetCurrent(), buf).ToLocalChecked();
   auto result = cpuProfiler_->Start(
       title,
       includeLines_ ? CpuProfilingMode::kCallerLineNumbers
@@ -1117,12 +1124,13 @@ Result WallProfiler::StartInternal() {
   return {};
 }
 
-NAN_METHOD(WallProfiler::Stop) {
+void WallProfiler::Stop(const FunctionCallbackInfo<Value>& info) {
+  auto* isolate = info.GetIsolate();
   if (info.Length() != 1) {
-    return Nan::ThrowTypeError("Stop must have one argument.");
+    return ThrowTypeError(isolate, "Stop must have one argument.");
   }
   if (!info[0]->IsBoolean()) {
-    return Nan::ThrowTypeError("Restart must be a boolean.");
+    return ThrowTypeError(isolate, "Restart must be a boolean.");
   }
 
   bool restart = info[0].As<Boolean>()->Value();
@@ -1133,7 +1141,7 @@ NAN_METHOD(WallProfiler::Stop) {
   auto err = wallProfiler->StopImpl(restart, profile);
 
   if (!err.success) {
-    return Nan::ThrowTypeError(err.msg.c_str());
+    return ThrowTypeError(isolate, err.msg.c_str());
   }
   info.GetReturnValue().Set(profile);
 }
@@ -1260,14 +1268,17 @@ Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
                                  contextsByNodePtr,
                                  hasCpuTime,
                                  nonJSThreadsCpuTime);
-  Nan::Set(profile.As<v8::Object>(),
-           Nan::New("epochOffset").ToLocalChecked(),
-           Nan::New<v8::Number>(static_cast<double>(v8ToEpochOffset)));
+  auto* isolate = v8::Isolate::GetCurrent();
+  (void)profile.As<v8::Object>()->Set(
+      isolate->GetCurrentContext(),
+      String::NewFromUtf8Literal(
+          isolate, "epochOffset", NewStringType::kInternalized),
+      Number::New(isolate, static_cast<double>(v8ToEpochOffset)));
 
   v8_profile->Delete();
 
   if (!restart) {
-    Dispose(v8::Isolate::GetCurrent());
+    Dispose(isolate);
   } else if (workaroundV8Bug_) {
     waitForSignal(callCount + 1);
     std::atomic_signal_fence(std::memory_order_release);
@@ -1280,10 +1291,12 @@ Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
   return {};
 }
 
-NAN_MODULE_INIT(WallProfiler::Init) {
+void WallProfiler::Init(Local<Object> target) {
   auto isolate = v8::Isolate::GetCurrent();
-  Local<FunctionTemplate> tpl = Nan::New<FunctionTemplate>(New);
-  Local<String> className = Nan::New("TimeProfiler").ToLocalChecked();
+  auto context = isolate->GetCurrentContext();
+  Local<FunctionTemplate> tpl = FunctionTemplate::New(isolate, New);
+  Local<String> className = String::NewFromUtf8Literal(
+      isolate, "TimeProfiler", NewStringType::kInternalized);
   tpl->SetClassName(className);
   tpl->InstanceTemplate()->SetInternalFieldCount(1);
 
@@ -1293,12 +1306,12 @@ NAN_MODULE_INIT(WallProfiler::Init) {
       GetContext,
       SetContext);
 
-  Nan::SetPrototypeMethod(tpl, "start", Start);
-  Nan::SetPrototypeMethod(tpl, "stop", Stop);
-  Nan::SetPrototypeMethod(tpl, "dispose", Dispose);
-  Nan::SetPrototypeMethod(tpl,
-                          "v8ProfilerStuckEventLoopDetected",
-                          V8ProfilerStuckEventLoopDetected);
+  NODE_SET_PROTOTYPE_METHOD(tpl, "start", Start);
+  NODE_SET_PROTOTYPE_METHOD(tpl, "stop", Stop);
+  NODE_SET_PROTOTYPE_METHOD(tpl, "dispose", Dispose);
+  NODE_SET_PROTOTYPE_METHOD(tpl,
+                            "v8ProfilerStuckEventLoopDetected",
+                            V8ProfilerStuckEventLoopDetected);
   auto createHolderTpl = FunctionTemplate::New(isolate,
                                                CreateContextHolder,
                                                Local<Value>(),
@@ -1310,17 +1323,19 @@ NAN_MODULE_INIT(WallProfiler::Init) {
   createHolderTpl->SetClassName(createHolderName);
   tpl->PrototypeTemplate()->Set(createHolderName, createHolderTpl);
 
-  Nan::SetAccessor(tpl->InstanceTemplate(),
-                   Nan::New("state").ToLocalChecked(),
-                   SharedArrayGetter);
+  tpl->InstanceTemplate()->SetNativeDataProperty(
+      String::NewFromUtf8Literal(
+          isolate, "state", NewStringType::kInternalized),
+      SharedArrayGetter);
 
-  Nan::SetAccessor(tpl->InstanceTemplate(),
-                   Nan::New("metrics").ToLocalChecked(),
-                   GetMetrics);
+  tpl->InstanceTemplate()->SetNativeDataProperty(
+      String::NewFromUtf8Literal(
+          isolate, "metrics", NewStringType::kInternalized),
+      GetMetrics);
 
-  PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(
-      isolate, Nan::GetFunction(tpl).ToLocalChecked());
-  Nan::Set(target, className, Nan::GetFunction(tpl).ToLocalChecked());
+  auto ctor = tpl->GetFunction(context).ToLocalChecked();
+  PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(isolate, ctor);
+  (void)target->Set(context, className, ctor);
   // V8 property attributes are bit flags; combined values are valid.
   // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)
   v8::PropertyAttribute ReadOnlyDontDelete =
@@ -1329,15 +1344,21 @@ NAN_MODULE_INIT(WallProfiler::Init) {
   // V8 bit flags
 
   v8::Local<Object> constants = v8::Object::New(isolate);
-  Nan::DefineOwnProperty(constants,
-                         Nan::New("kSampleCount").ToLocalChecked(),
-                         Nan::New<Integer>(kSampleCount),
-                         ReadOnlyDontDelete)
+  constants
+      ->DefineOwnProperty(
+          context,
+          String::NewFromUtf8Literal(
+              isolate, "kSampleCount", NewStringType::kInternalized),
+          Integer::New(isolate, kSampleCount),
+          ReadOnlyDontDelete)
       .FromJust();
-  Nan::DefineOwnProperty(target,
-                         Nan::New("constants").ToLocalChecked(),
-                         constants,
-                         ReadOnlyDontDelete)
+  target
+      ->DefineOwnProperty(
+          context,
+          String::NewFromUtf8Literal(
+              isolate, "constants", NewStringType::kInternalized),
+          constants,
+          ReadOnlyDontDelete)
       .FromJust();
 }
 
@@ -1539,26 +1560,30 @@ void WallProfiler::CreateContextHolder(
   info.GetReturnValue().Set(contextHolder);
 }
 
-NAN_GETTER(WallProfiler::SharedArrayGetter) {
-  auto profiler = Unwrap(info.This());
-  info.GetReturnValue().Set(profiler->jsArray_.Get(v8::Isolate::GetCurrent()));
+void WallProfiler::SharedArrayGetter(Local<Name> /*property*/,
+                                     const PropertyCallbackInfo<Value>& info) {
+  auto profiler = Unwrap(GetPropertyHolder(info));
+  info.GetReturnValue().Set(profiler->jsArray_.Get(info.GetIsolate()));
 }
 
-NAN_GETTER(WallProfiler::GetMetrics) {
-  auto profiler = Unwrap(info.This());
+void WallProfiler::GetMetrics(Local<Name> /*property*/,
+                              const PropertyCallbackInfo<Value>& info) {
+  auto profiler = Unwrap(GetPropertyHolder(info));
   info.GetReturnValue().Set(profiler->GetMetrics(info.GetIsolate()));
 }
 
-NAN_METHOD(WallProfiler::V8ProfilerStuckEventLoopDetected) {
+void WallProfiler::V8ProfilerStuckEventLoopDetected(
+    const FunctionCallbackInfo<Value>& info) {
   auto profiler = Unwrap(info.This());
   info.GetReturnValue().Set(profiler->v8ProfilerStuckEventLoopDetected());
 }
 
-NAN_METHOD(WallProfiler::Dispose) {
+void WallProfiler::Dispose(const FunctionCallbackInfo<Value>& info) {
   auto profiler = Unwrap(info.This());
   // Profiler must already be stopped when this is called.
   if (profiler->started_) {
-    return Nan::ThrowTypeError("Profiler is still running, stop it first.");
+    return ThrowTypeError(info.GetIsolate(),
+                          "Profiler is still running, stop it first.");
   }
   delete profiler;
 }

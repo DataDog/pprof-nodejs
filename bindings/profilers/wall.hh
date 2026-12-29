@@ -19,8 +19,8 @@
 #include "contexts.hh"
 #include "thread-cpu-clock.hh"
 
-#include <nan.h>
 #include <v8-profiler.h>
+#include <v8.h>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -219,12 +219,13 @@ class WallProfiler {
   void OnGCStart(v8::Isolate* isolate);
   void OnGCEnd();
 
-  static NAN_METHOD(New);
-  static NAN_METHOD(Start);
-  static NAN_METHOD(Stop);
-  static NAN_METHOD(V8ProfilerStuckEventLoopDetected);
-  static NAN_METHOD(Dispose);
-  static NAN_MODULE_INIT(Init);
+  static void New(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void Start(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void Stop(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void V8ProfilerStuckEventLoopDetected(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void Dispose(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void Init(v8::Local<v8::Object> target);
   static void GetContext(v8::Local<v8::Name> property,
                          const v8::PropertyCallbackInfo<v8::Value>& info);
   static void SetContext(v8::Local<v8::Name> property,
@@ -232,8 +233,11 @@ class WallProfiler {
                          const v8::PropertyCallbackInfo<void>& info);
   static void CreateContextHolder(
       const v8::FunctionCallbackInfo<v8::Value>& info);
-  static NAN_GETTER(SharedArrayGetter);
-  static NAN_GETTER(GetMetrics);
+  static void SharedArrayGetter(
+      v8::Local<v8::Name> property,
+      const v8::PropertyCallbackInfo<v8::Value>& info);
+  static void GetMetrics(v8::Local<v8::Name> property,
+                         const v8::PropertyCallbackInfo<v8::Value>& info);
 };
 
 }  // namespace dd
