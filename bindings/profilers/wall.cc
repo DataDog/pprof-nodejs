@@ -968,8 +968,9 @@ NAN_METHOD(WallProfiler::New) {
     info.GetReturnValue().Set(info.This());
   } else {
     v8::Local<v8::Value> arg = info[0];
-    v8::Local<v8::Function> cons = Nan::New(
-        PerIsolateData::For(info.GetIsolate())->WallProfilerConstructor());
+    v8::Local<v8::Function> cons = PerIsolateData::For(info.GetIsolate())
+                                       ->WallProfilerConstructor()
+                                       .Get(info.GetIsolate());
     info.GetReturnValue().Set(Nan::NewInstance(cons, 1, &arg).ToLocalChecked());
   }
 }
@@ -1302,7 +1303,7 @@ NAN_MODULE_INIT(WallProfiler::Init) {
                    GetMetrics);
 
   PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(
-      Nan::GetFunction(tpl).ToLocalChecked());
+      isolate, Nan::GetFunction(tpl).ToLocalChecked());
   Nan::Set(target, className, Nan::GetFunction(tpl).ToLocalChecked());
   // V8 property attributes are bit flags; combined values are valid.
   // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)

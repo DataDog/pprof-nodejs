@@ -22,6 +22,21 @@
 
 namespace dd {
 
+inline void ThrowError(v8::Isolate* isolate, const char* msg) {
+  isolate->ThrowException(v8::Exception::Error(
+      v8::String::NewFromUtf8(isolate, msg).ToLocalChecked()));
+}
+
+inline void ThrowTypeError(v8::Isolate* isolate, const char* msg) {
+  isolate->ThrowException(v8::Exception::TypeError(
+      v8::String::NewFromUtf8(isolate, msg).ToLocalChecked()));
+}
+
+inline void ThrowRangeError(v8::Isolate* isolate, const char* msg) {
+  isolate->ThrowException(v8::Exception::RangeError(
+      v8::String::NewFromUtf8(isolate, msg).ToLocalChecked()));
+}
+
 inline std::string ToStdString(v8::Isolate* isolate,
                                v8::Local<v8::String> str) {
   // Match Nan::Utf8String on empty handles (e.g. unloaded scripts).

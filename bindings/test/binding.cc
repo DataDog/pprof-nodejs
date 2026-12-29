@@ -23,7 +23,6 @@
 #include <vector>
 
 #include "allocation-profile.hh"
-#include "nan.h"
 #include "node.h"
 #include "node_version.h"
 #include "profilers/sampling-heap-pruner.hh"
@@ -426,9 +425,12 @@ NODE_MODULE_INIT(/* exports, module, context */) {
 
   // End test and set `process.exitCode`
   int exitCode = t.end();
-  auto processKey = Nan::New<v8::String>("process").ToLocalChecked();
-  auto process = Nan::Get(context->Global(), processKey).ToLocalChecked();
-  Nan::Set(process.As<v8::Object>(),
-           Nan::New<v8::String>("exitCode").ToLocalChecked(),
-           Nan::New<v8::Number>(exitCode));
+  v8::Isolate* isolate = context->GetIsolate();
+  auto processKey = v8::String::NewFromUtf8Literal(isolate, "process");
+  auto process = context->Global()->Get(context, processKey).ToLocalChecked();
+  process.As<v8::Object>()
+      ->Set(context,
+            v8::String::NewFromUtf8Literal(isolate, "exitCode"),
+            v8::Number::New(isolate, exitCode))
+      .Check();
 }

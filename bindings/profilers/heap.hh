@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <nan.h>
+#include <v8.h>
 
 namespace dd {
 
@@ -24,21 +24,26 @@ class HeapProfiler {
  public:
   // Signature:
   // startSamplingHeapProfiler()
-  static NAN_METHOD(StartSamplingHeapProfiler);
+  static void StartSamplingHeapProfiler(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
 
   // Signature:
   // stopSamplingHeapProfiler()
-  static NAN_METHOD(StopSamplingHeapProfiler);
+  static void StopSamplingHeapProfiler(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
 
   // Signature:
   // getAllocationProfile(): AllocationProfileNode
-  static NAN_METHOD(GetAllocationProfile);
+  static void GetAllocationProfile(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
 
-  static NAN_METHOD(MonitorOutOfMemory);
+  static void MonitorOutOfMemory(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
 
-  static NAN_METHOD(UsesInPlacePruner);
+  static void UsesInPlacePruner(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
 
-  static NAN_MODULE_INIT(Init);
+  static void Init(v8::Local<v8::Object> target);
 };
 
 }  // namespace dd

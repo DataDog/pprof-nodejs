@@ -577,38 +577,41 @@ size_t NearHeapLimit(void* data,
              : current_heap_limit;
 }
 
-NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
+void HeapProfiler::MonitorOutOfMemory(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  auto* isolate = info.GetIsolate();
   if (info.Length() != 8) {
-    return Nan::ThrowTypeError("MonitorOOMCondition must have 8 arguments.");
+    return ThrowTypeError(isolate,
+                          "MonitorOOMCondition must have 8 arguments.");
   }
   if (!info[0]->IsUint32()) {
-    return Nan::ThrowTypeError("Heap limit extension size must be a uint32.");
+    return ThrowTypeError(isolate,
+                          "Heap limit extension size must be a uint32.");
   }
   if (!info[1]->IsUint32()) {
-    return Nan::ThrowTypeError(
-        "Max heap limit extension count must be a uint32.");
+    return ThrowTypeError(isolate,
+                          "Max heap limit extension count must be a uint32.");
   }
   if (!info[2]->IsBoolean()) {
-    return Nan::ThrowTypeError("DumpHeapProfileOnStdErr must be a boolean.");
+    return ThrowTypeError(isolate,
+                          "DumpHeapProfileOnStdErr must be a boolean.");
   }
   if (!info[3]->IsArray()) {
-    return Nan::ThrowTypeError("Export command must be a string array.");
+    return ThrowTypeError(isolate, "Export command must be a string array.");
   }
   if (!info[4]->IsNullOrUndefined() && !info[4]->IsFunction()) {
-    return Nan::ThrowTypeError("Callback name must be a function.");
+    return ThrowTypeError(isolate, "Callback name must be a function.");
   }
   if (!info[5]->IsUint32()) {
-    return Nan::ThrowTypeError("CallbackMode must be a uint32.");
+    return ThrowTypeError(isolate, "CallbackMode must be a uint32.");
   }
   if (!info[6]->IsBoolean()) {
-    return Nan::ThrowTypeError("IsMainThread must be a boolean.");
+    return ThrowTypeError(isolate, "IsMainThread must be a boolean.");
   }
   if (!info[7]->IsBoolean()) {
-    return Nan::ThrowTypeError(
-        "AutomaticHeapLimitExtension must be a boolean.");
+    return ThrowTypeError(isolate,
+                          "AutomaticHeapLimitExtension must be a boolean.");
   }
-
-  auto isolate = v8::Isolate::GetCurrent();
 
   // Reuse existing state if present so sample_interval/allocations set by
   // StartSamplingHeapProfiler survive. Only OOM-owned fields are reset below.
@@ -633,13 +636,14 @@ NAN_METHOD(HeapProfiler::MonitorOutOfMemory) {
   state->isMainThread = info[6].As<v8::Boolean>()->Value();
   state->automatic_heap_extension = info[7].As<v8::Boolean>()->Value();
   if (!info[4]->IsNullOrUndefined() && state->callbackMode != kNoCallback) {
-    state->callback.Reset(Nan::To<v8::Function>(info[4]).ToLocalChecked());
+    state->callback.Reset(info[4].As<v8::Function>());
   }
 
+  auto context = isolate->GetCurrentContext();
   auto commands = info[3].As<v8::Array>();
   for (uint32_t i = 0; i < commands->Length(); ++i) {
-    auto value = Nan::Get(commands, i).ToLocalChecked();
-    if (value->IsString()) {
+    v8::Local<v8::Value> value;
+    if (commands->Get(context, i).ToLocal(&value) && value->IsString()) {
       state->export_command.push_back(
           ToStdString(isolate, value.As<v8::String>()));
     }

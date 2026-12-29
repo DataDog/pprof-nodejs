@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <nan.h>
 #include <v8-profiler.h>
 #include <cstdint>
 #include "contexts.hh"
