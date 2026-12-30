@@ -20,9 +20,53 @@ import {gzip, gzipSync} from 'zlib';
 import {Profile} from 'pprof-format';
 
 const gzipPromise = promisify(gzip);
+const defaultEncodeAsync = Profile.prototype.encodeAsync;
+const maxIdleBufferLength = 2 * 1024 * 1024;
+let idleBuffer: Uint8Array | undefined;
+
+type EncodeAsyncWithAllocator = (
+  this: Profile,
+  allocate: (length: number) => Uint8Array,
+) => Promise<Uint8Array>;
 
 export function encode(profile: Profile): Promise<Buffer> {
-  return profile.encodeAsync().then(gzipPromise);
+  const encodeAsync = profile.encodeAsync;
+  if (encodeAsync === defaultEncodeAsync) {
+    const encodeAsyncWithAllocator = (
+      profile as Profile & {encodeAsyncWithAllocator?: EncodeAsyncWithAllocator}
+    ).encodeAsyncWithAllocator;
+    if (typeof encodeAsyncWithAllocator === 'function') {
+      return encodeWithReusableBuffer(profile, encodeAsyncWithAllocator);
+    }
+  }
+  return encodeAsync.call(profile).then(gzipPromise);
+}
+
+async function encodeWithReusableBuffer(
+  profile: Profile,
+  encodeAsyncWithAllocator: EncodeAsyncWithAllocator,
+): Promise<Buffer> {
+  let lease: Uint8Array | undefined;
+  try {
+    const bytes = await encodeAsyncWithAllocator.call(profile, length => {
+      if (idleBuffer !== undefined && idleBuffer.length >= length) {
+        lease = idleBuffer;
+        idleBuffer = undefined;
+      } else {
+        lease = new Uint8Array(length);
+      }
+      return lease.length === length ? lease : lease.subarray(0, length);
+    });
+    return await gzipPromise(bytes);
+  } finally {
+    if (
+      lease !== undefined &&
+      lease.length <= maxIdleBufferLength &&
+      (idleBuffer?.length ?? 0) < lease.length
+    ) {
+      idleBuffer = lease;
+    }
+  }
 }
 
 export function encodeSync(profile: Profile): Buffer {
