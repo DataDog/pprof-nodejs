@@ -55,7 +55,7 @@
     "eslint-plugin-n": "^18.6.0",
     "gts": "^7.0.0",
     "js-green-licenses": "^4.0.0",
-    "mocha": "^11.8.0",
+    "mocha": "^11.8.2",
     "nan": "^2.30.0",
     "nyc": "^18.0.0",
     "semver": "^7.8.6",
