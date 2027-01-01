@@ -677,7 +677,7 @@ void InterruptCallback(v8::Isolate* isolate, void* data) {
 }
 
 void AsyncCallback(uv_async_t* handle) {
-  InterruptCallback(static_cast<v8::Isolate*>(handle->data), nullptr);
+  InterruptCallback(v8::Isolate::GetCurrent(), nullptr);
 }
 
 }  // namespace dd

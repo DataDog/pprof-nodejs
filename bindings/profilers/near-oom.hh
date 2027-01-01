@@ -98,7 +98,6 @@ struct HeapProfilerState {
     // from the one of HeapProfilerState since uv_close is asynchronous
     async = new uv_async_t();
     uv_async_init(node::GetCurrentEventLoop(isolate), async, AsyncCallback);
-    async->data = isolate;
     uv_unref(reinterpret_cast<uv_handle_t*>(async));
   }
 
