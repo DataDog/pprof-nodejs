@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <nan.h>
 #include <node.h>
 #include <v8.h>
 
@@ -37,7 +36,7 @@
 // store therefore observes the property this addon actually depends on,
 // instead of inferring it from the Node version, process.execArgv, or whether
 // run() happens to dispatch through the instance's enterWith.
-static NAN_METHOD(CpedMapContains) {
+static void CpedMapContains(const v8::FunctionCallbackInfo<v8::Value>& info) {
 #if NODE_MAJOR_VERSION >= 22
   // A malformed call must not accidentally answer true by comparing an absent
   // key's undefined against an undefined expected value.
@@ -61,7 +60,7 @@ static NAN_METHOD(CpedMapContains) {
   info.GetReturnValue().Set(false);
 }
 
-static NAN_METHOD(GetNativeThreadId) {
+static void GetNativeThreadId(const v8::FunctionCallbackInfo<v8::Value>& info) {
 #ifdef __APPLE__
   uint64_t native_id;
   (void)pthread_threadid_np(nullptr, &native_id);
@@ -85,6 +84,6 @@ NODE_MODULE_INIT(/* exports, module, context */) {
   dd::HeapProfiler::Init(exports);
   dd::WallProfiler::Init(exports);
   dd::OtelThreadCtx::Init(exports);
-  Nan::SetMethod(exports, "getNativeThreadId", GetNativeThreadId);
-  Nan::SetMethod(exports, "cpedMapContains", CpedMapContains);
+  NODE_SET_METHOD(exports, "getNativeThreadId", GetNativeThreadId);
+  NODE_SET_METHOD(exports, "cpedMapContains", CpedMapContains);
 }

@@ -54,7 +54,7 @@ PerIsolateData* PerIsolateData::For(v8::Isolate* isolate) {
   return perIsolateData;
 }
 
-Nan::Global<v8::Function>& PerIsolateData::WallProfilerConstructor() {
+v8::Global<v8::Function>& PerIsolateData::WallProfilerConstructor() {
   return wall_profiler_constructor;
 }
 
@@ -72,11 +72,11 @@ v8::Local<v8::DictionaryTemplate> PerIsolateData::GetDictionaryTemplate(
   auto& arity = dictionary_template_arities[index];
   if (tmpl.IsEmpty()) {
     arity = names.size();
-    tmpl.Reset(v8::DictionaryTemplate::New(isolate, names));
+    tmpl.Reset(isolate, v8::DictionaryTemplate::New(isolate, names));
   } else {
     assert(arity == names.size());
   }
-  return Nan::New(tmpl);
+  return tmpl.Get(isolate);
 }
 #endif
 

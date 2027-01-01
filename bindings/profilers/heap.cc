@@ -21,15 +21,18 @@
 #include "per-isolate-data.hh"
 #include "sampling-heap-pruner.hh"
 #include "translate-heap-profile.hh"
+#include "v8-utils.hh"
 
 #include <memory>
 
+#include <node.h>
 #include <node_version.h>
 #include <v8-profiler.h>
 
 namespace dd {
 
-NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
+void HeapProfiler::StartSamplingHeapProfiler(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
   auto isolate = info.GetIsolate();
 
   bool has_args = false;
@@ -39,31 +42,32 @@ NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
 
   if (info.Length() == 2 || info.Length() == 3) {
     if (!info[0]->IsUint32()) {
-      return Nan::ThrowTypeError("First argument type must be uint32.");
+      return ThrowTypeError(isolate, "First argument type must be uint32.");
     }
     if (!info[1]->IsNumber()) {
-      return Nan::ThrowTypeError("Second argument type must be Integer.");
+      return ThrowTypeError(isolate, "Second argument type must be Integer.");
     }
     if (info.Length() == 3 && !info[2]->IsBoolean()) {
-      return Nan::ThrowTypeError("Third argument type must be boolean.");
+      return ThrowTypeError(isolate, "Third argument type must be boolean.");
     }
 
     has_args = true;
     sample_interval = info[0].As<v8::Integer>()->Value();
     if (sample_interval == 0) {
-      return Nan::ThrowRangeError("Sample interval must be greater than 0.");
+      return ThrowRangeError(isolate,
+                             "Sample interval must be greater than 0.");
     }
     stack_depth = info[1].As<v8::Integer>()->Value();
     allocations = info.Length() == 3 && info[2].As<v8::Boolean>()->Value();
 #if NODE_MAJOR_VERSION < 26
     if (allocations) {
-      return Nan::ThrowError(
-          "Allocation profiling requires Node.js 26 or newer.");
+      return ThrowError(isolate,
+                        "Allocation profiling requires Node.js 26 or newer.");
     }
 #endif
   } else if (info.Length() != 0) {
-    return Nan::ThrowTypeError(
-        "StartSamplingHeapProfiler must have 0, 2, or 3 arguments.");
+    return ThrowTypeError(
+        isolate, "StartSamplingHeapProfiler must have 0, 2, or 3 arguments.");
   }
 
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
@@ -88,7 +92,8 @@ NAN_METHOD(HeapProfiler::StartSamplingHeapProfiler) {
 
 // Signature:
 // stopSamplingHeapProfiler()
-NAN_METHOD(HeapProfiler::StopSamplingHeapProfiler) {
+void HeapProfiler::StopSamplingHeapProfiler(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
   auto isolate = info.GetIsolate();
 
   // Uninstall explicitly rather than leaving it to ~HeapProfilerState. reset()
@@ -113,7 +118,8 @@ NAN_METHOD(HeapProfiler::StopSamplingHeapProfiler) {
 
 // Signature:
 // getAllocationProfile(): AllocationProfileNode
-NAN_METHOD(HeapProfiler::GetAllocationProfile) {
+void HeapProfiler::GetAllocationProfile(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
   auto isolate = info.GetIsolate();
   // Deliberate by-value copy to pin HeapProfilerState for this call.
   auto state = PerIsolateData::For(isolate)->GetHeapProfilerState();
@@ -124,7 +130,7 @@ NAN_METHOD(HeapProfiler::GetAllocationProfile) {
     if (state) {
       state->pruner.Reset();
     }
-    return Nan::ThrowError("Heap profiler is not enabled.");
+    return ThrowError(isolate, "Heap profiler is not enabled.");
   }
   // A non-null profile only proves V8's sampling heap profiler is running; it
   // does not imply we are the one who started it. Anything else in the process
@@ -158,25 +164,30 @@ NAN_METHOD(HeapProfiler::GetAllocationProfile) {
   }
 }
 
-NAN_METHOD(HeapProfiler::UsesInPlacePruner) {
+void HeapProfiler::UsesInPlacePruner(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
   auto isolate = info.GetIsolate();
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
   const bool active = state && state->pruner.IsActive();
-  info.GetReturnValue().Set(Nan::New<v8::Boolean>(active));
+  info.GetReturnValue().Set(active);
 }
 
-NAN_MODULE_INIT(HeapProfiler::Init) {
-  v8::Local<v8::Object> heapProfiler = Nan::New<v8::Object>();
-  Nan::SetMethod(
+void HeapProfiler::Init(v8::Local<v8::Object> target) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  v8::Local<v8::Object> heapProfiler = v8::Object::New(isolate);
+  NODE_SET_METHOD(
       heapProfiler, "startSamplingHeapProfiler", StartSamplingHeapProfiler);
-  Nan::SetMethod(
+  NODE_SET_METHOD(
       heapProfiler, "stopSamplingHeapProfiler", StopSamplingHeapProfiler);
-  Nan::SetMethod(heapProfiler, "getAllocationProfile", GetAllocationProfile);
-  Nan::SetMethod(heapProfiler, "monitorOutOfMemory", MonitorOutOfMemory);
-  Nan::SetMethod(heapProfiler, "usesInPlacePruner", UsesInPlacePruner);
-  Nan::Set(target,
-           Nan::New<v8::String>("heapProfiler").ToLocalChecked(),
-           heapProfiler);
+  NODE_SET_METHOD(heapProfiler, "getAllocationProfile", GetAllocationProfile);
+  NODE_SET_METHOD(heapProfiler, "monitorOutOfMemory", MonitorOutOfMemory);
+  NODE_SET_METHOD(heapProfiler, "usesInPlacePruner", UsesInPlacePruner);
+  target
+      ->Set(context,
+            v8::String::NewFromUtf8Literal(isolate, "heapProfiler"),
+            heapProfiler)
+      .Check();
 }
 
 }  // namespace dd
