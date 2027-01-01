@@ -27,6 +27,7 @@ inline std::string ToStdString(v8::Isolate* isolate,
   if (str.IsEmpty() || str->Length() == 0) {
     return {};
   }
+  v8::HandleScope scope(isolate);
 #if NODE_MAJOR_VERSION >= 24
   const size_t len = str->Utf8LengthV2(isolate);
   std::string out(len, '\0');
@@ -35,9 +36,6 @@ inline std::string ToStdString(v8::Isolate* isolate,
   out.resize(written);
 #else
   const int len = str->Utf8Length(isolate);
-  if (len <= 0) {
-    return {};
-  }
   std::string out(static_cast<size_t>(len), '\0');
   const int written = str->WriteUtf8(
       isolate,
@@ -45,7 +43,7 @@ inline std::string ToStdString(v8::Isolate* isolate,
       len,
       nullptr,
       v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
-  out.resize(written > 0 ? static_cast<size_t>(written) : 0);
+  out.resize(static_cast<size_t>(written));
 #endif
   return out;
 }

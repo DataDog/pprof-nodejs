@@ -383,7 +383,22 @@ void TestTranslateAllocationProfileToCpp(Tap& t) {
   root.children = {
       &child_empty_handles, &child_ascii, &child_unicode, &child_long};
 
+  const int handles_before = v8::HandleScope::NumberOfHandles(isolate);
   auto cpp_root = dd::TranslateAllocationProfileToCpp(&root);
+  const int handles_after = v8::HandleScope::NumberOfHandles(isolate);
+  t.equal(handles_after, handles_before);
+
+  auto cons_str = v8::String::Concat(isolate,
+                                     v8_str(std::string(500, 'x').c_str()),
+                                     v8_str(std::string(500, 'y').c_str()));
+  v8::AllocationProfile::Node cons_node{};
+  cons_node.name = cons_str;
+  cons_node.script_name = cons_str;
+  const int handles_before_cons = v8::HandleScope::NumberOfHandles(isolate);
+  auto cpp_cons = dd::TranslateAllocationProfileToCpp(&cons_node);
+  const int handles_after_cons = v8::HandleScope::NumberOfHandles(isolate);
+  t.equal(handles_after_cons, handles_before_cons);
+  t.equal(cpp_cons->name.size(), static_cast<size_t>(1000));
   t.equal(cpp_root->name, std::string(""));
   t.equal(cpp_root->script_name, std::string(""));
   t.equal(cpp_root->children.size(), static_cast<size_t>(4));
