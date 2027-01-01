@@ -616,7 +616,6 @@ void HeapProfiler::MonitorOutOfMemory(
   auto context = isolate->GetCurrentContext();
   auto commands = info[3].As<v8::Array>();
   std::vector<std::string> export_command;
-  export_command.reserve(commands->Length());
   for (uint32_t i = 0; i < commands->Length(); ++i) {
     v8::Local<v8::Value> value;
     if (!commands->Get(context, i).ToLocal(&value)) {
