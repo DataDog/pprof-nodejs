@@ -613,6 +613,20 @@ void HeapProfiler::MonitorOutOfMemory(
                           "AutomaticHeapLimitExtension must be a boolean.");
   }
 
+  auto context = isolate->GetCurrentContext();
+  auto commands = info[3].As<v8::Array>();
+  std::vector<std::string> export_command;
+  export_command.reserve(commands->Length());
+  for (uint32_t i = 0; i < commands->Length(); ++i) {
+    v8::Local<v8::Value> value;
+    if (!commands->Get(context, i).ToLocal(&value)) {
+      return;
+    }
+    if (value->IsString()) {
+      export_command.push_back(ToStdString(isolate, value.As<v8::String>()));
+    }
+  }
+
   // Reuse existing state if present so sample_interval/allocations set by
   // StartSamplingHeapProfiler survive. Only OOM-owned fields are reset below.
   auto& state = PerIsolateData::For(isolate)->GetHeapProfilerState();
@@ -626,7 +640,7 @@ void HeapProfiler::MonitorOutOfMemory(
   state->current_heap_extension_count = 0;
   state->automatic_heap_extension_size.reset();
   state->profile.reset();
-  state->export_command.clear();
+  state->export_command = std::move(export_command);
   state->callback.Reset();
 
   state->heap_extension_size = info[0].As<v8::Integer>()->Value();
@@ -637,16 +651,6 @@ void HeapProfiler::MonitorOutOfMemory(
   state->automatic_heap_extension = info[7].As<v8::Boolean>()->Value();
   if (!info[4]->IsNullOrUndefined() && state->callbackMode != kNoCallback) {
     state->callback.Reset(info[4].As<v8::Function>());
-  }
-
-  auto context = isolate->GetCurrentContext();
-  auto commands = info[3].As<v8::Array>();
-  for (uint32_t i = 0; i < commands->Length(); ++i) {
-    v8::Local<v8::Value> value;
-    if (commands->Get(context, i).ToLocal(&value) && value->IsString()) {
-      state->export_command.push_back(
-          ToStdString(isolate, value.As<v8::String>()));
-    }
   }
 
   if (!state->callback.IsEmpty() && (state->callbackMode & kAsyncCallback)) {

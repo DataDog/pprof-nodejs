@@ -425,7 +425,7 @@ NODE_MODULE_INIT(/* exports, module, context */) {
 
   // End test and set `process.exitCode`
   int exitCode = t.end();
-  v8::Isolate* isolate = context->GetIsolate();
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
   auto processKey = v8::String::NewFromUtf8Literal(isolate, "process");
   auto process = context->Global()->Get(context, processKey).ToLocalChecked();
   process.As<v8::Object>()
