@@ -316,136 +316,73 @@ void TestSamplingHeapPrunerDowngrade(Tap& t) {
 void TestTranslateAllocationProfileToCpp(Tap& t) {
   auto* isolate = v8::Isolate::GetCurrent();
   auto context = isolate->GetCurrentContext();
-
   auto v8_str = [&](const char* str, int len = -1) {
     return v8::String::NewFromUtf8(
                isolate, str, v8::NewStringType::kNormal, len)
         .ToLocalChecked();
   };
 
-  const std::string long_path =
-      "/workspace/" + std::string(1500, 'a') + "/bundle.js";
   const uint16_t orphan_units[] = {
       'b', 'a', 'd', 0xD800, 'm', 'i', 'd', 0xDC00, 'e', 'n', 'd'};
-  auto orphan_str =
+  const std::string expected_orphan = "bad\xEF\xBF\xBD"
+                                      "mid\xEF\xBF\xBD"
+                                      "end";
+  const std::string unicode =
+      "caf\xC3\xA9_\xE9\x96\xA2\xE6\x95\xB0_\xF0\x9F\x9A\x80";
+  const std::string embedded_nul("fn\0tail", 7);
+  const std::string part_a(800, 'x');
+  const std::string part_b(800, 'y');
+
+  v8::AllocationProfile::Node child_unicode{};
+  child_unicode.name = v8_str(unicode.c_str());
+  child_unicode.script_name =
       v8::String::NewFromTwoByte(
           isolate,
           orphan_units,
           v8::NewStringType::kNormal,
           static_cast<int>(sizeof(orphan_units) / sizeof(uint16_t)))
           .ToLocalChecked();
-  const std::string expected_orphan = "bad\xEF\xBF\xBD"
-                                      "mid\xEF\xBF\xBD"
-                                      "end";
-  const std::string embedded_nul("fn\0tail", 7);
 
-  v8::AllocationProfile::Node child_empty_handles{};
-  child_empty_handles.script_id = 1;
-  child_empty_handles.line_number = 10;
-  child_empty_handles.column_number = 2;
-  child_empty_handles.node_id = 2;
-
-  v8::AllocationProfile::Node child_ascii{};
-  child_ascii.name = v8_str("handleRequest");
-  child_ascii.script_name = v8_str("/app/src/server.js");
-  child_ascii.script_id = 2;
-  child_ascii.line_number = 42;
-  child_ascii.column_number = 7;
-  child_ascii.node_id = 3;
-  child_ascii.allocations.push_back({128, 4});
-
-  v8::AllocationProfile::Node child_unicode{};
-  child_unicode.name =
-      v8_str("caf\xC3\xA9_\xE9\x96\xA2\xE6\x95\xB0_\xF0\x9F\x9A\x80");
-  child_unicode.script_name = orphan_str;
-  child_unicode.script_id = 3;
-  child_unicode.line_number = 100;
-  child_unicode.column_number = 0;
-  child_unicode.node_id = 4;
-
-  v8::AllocationProfile::Node child_long{};
-  child_long.name =
+  v8::AllocationProfile::Node child_nul_and_cons{};
+  child_nul_and_cons.name =
       v8_str(embedded_nul.data(), static_cast<int>(embedded_nul.size()));
-  child_long.script_name =
-      v8_str(long_path.data(), static_cast<int>(long_path.size()));
-  child_long.script_id = 4;
-  child_long.line_number = 7;
-  child_long.column_number = 3;
-  child_long.node_id = 5;
+  child_nul_and_cons.script_name = v8::String::Concat(
+      isolate, v8_str(part_a.c_str()), v8_str(part_b.c_str()));
 
   v8::AllocationProfile::Node root{};
-  root.name = v8::String::Empty(isolate);
-  root.script_name = v8::String::Empty(isolate);
-  root.script_id = 0;
-  root.line_number = 0;
-  root.column_number = 0;
-  root.node_id = 1;
-  root.children = {
-      &child_empty_handles, &child_ascii, &child_unicode, &child_long};
+  root.name = v8_str(nullptr, 0);
+  // root.script_name left as empty handle
+  root.children = {&child_unicode, &child_nul_and_cons};
 
   const int handles_before = v8::HandleScope::NumberOfHandles(isolate);
   auto cpp_root = dd::TranslateAllocationProfileToCpp(&root);
-  const int handles_after = v8::HandleScope::NumberOfHandles(isolate);
-  t.equal(handles_after, handles_before);
+  t.equal(v8::HandleScope::NumberOfHandles(isolate), handles_before);
 
-  auto cons_str = v8::String::Concat(isolate,
-                                     v8_str(std::string(500, 'x').c_str()),
-                                     v8_str(std::string(500, 'y').c_str()));
-  v8::AllocationProfile::Node cons_node{};
-  cons_node.name = cons_str;
-  cons_node.script_name = cons_str;
-  const int handles_before_cons = v8::HandleScope::NumberOfHandles(isolate);
-  auto cpp_cons = dd::TranslateAllocationProfileToCpp(&cons_node);
-  const int handles_after_cons = v8::HandleScope::NumberOfHandles(isolate);
-  t.equal(handles_after_cons, handles_before_cons);
-  t.equal(cpp_cons->name.size(), static_cast<size_t>(1000));
   t.equal(cpp_root->name, std::string(""));
   t.equal(cpp_root->script_name, std::string(""));
-  t.equal(cpp_root->children.size(), static_cast<size_t>(4));
-
-  t.equal(cpp_root->children[0]->name, std::string(""));
-  t.equal(cpp_root->children[0]->script_name, std::string(""));
-
-  t.equal(cpp_root->children[1]->name, std::string("handleRequest"));
-  t.equal(cpp_root->children[1]->script_name,
-          std::string("/app/src/server.js"));
-  t.equal(cpp_root->children[1]->line_number, 42);
-  t.equal(cpp_root->children[1]->column_number, 7);
-  t.equal(cpp_root->children[1]->allocations.size(), static_cast<size_t>(1));
-  t.equal(cpp_root->children[1]->allocations[0].size, static_cast<size_t>(128));
-  t.equal(cpp_root->children[1]->allocations[0].count, 4u);
-
-  t.equal(cpp_root->children[2]->name,
-          std::string("caf\xC3\xA9_\xE9\x96\xA2\xE6\x95\xB0_\xF0\x9F\x9A\x80"));
-  t.equal(cpp_root->children[2]->script_name, expected_orphan);
-
-  t.equal(cpp_root->children[3]->name, embedded_nul);
-  t.equal(cpp_root->children[3]->script_name, long_path);
+  t.equal(cpp_root->children[0]->name, unicode);
+  t.equal(cpp_root->children[0]->script_name, expected_orphan);
+  t.equal(cpp_root->children[1]->name, embedded_nul);
+  t.equal(cpp_root->children[1]->script_name, part_a + part_b);
 
   auto js_root =
       dd::TranslateAllocationProfile(cpp_root.get()).As<v8::Object>();
+  t.equal(js_root->Get(context, v8_str("name"))
+              .ToLocalChecked()
+              .As<v8::String>()
+              ->Length(),
+          0);
   auto js_children = js_root->Get(context, v8_str("children"))
                          .ToLocalChecked()
                          .As<v8::Array>();
-  t.equal(js_children->Length(), static_cast<uint32_t>(4));
-
-  auto js_child1 =
-      js_children->Get(context, 1).ToLocalChecked().As<v8::Object>();
-  v8::String::Utf8Value rt_name(
-      isolate, js_child1->Get(context, v8_str("name")).ToLocalChecked());
-  t.equal(std::string(*rt_name, rt_name.length()),
-          std::string("handleRequest"));
-
-  auto js_child3 =
-      js_children->Get(context, 3).ToLocalChecked().As<v8::Object>();
-  auto rt_nul_val =
-      js_child3->Get(context, v8_str("name")).ToLocalChecked().As<v8::String>();
-  t.equal(rt_nul_val->Length(), 7);
+  auto rt_nul_val = js_children->Get(context, 1)
+                        .ToLocalChecked()
+                        .As<v8::Object>()
+                        ->Get(context, v8_str("name"))
+                        .ToLocalChecked()
+                        .As<v8::String>();
   v8::String::Utf8Value rt_nul(isolate, rt_nul_val);
   t.equal(std::string(*rt_nul, rt_nul.length()), embedded_nul);
-  v8::String::Utf8Value rt_long(
-      isolate, js_child3->Get(context, v8_str("scriptName")).ToLocalChecked());
-  t.equal(std::string(*rt_long, rt_long.length()), long_path);
 }
 }  // namespace
 

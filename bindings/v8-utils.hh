@@ -24,26 +24,25 @@ namespace dd {
 
 inline std::string ToStdString(v8::Isolate* isolate,
                                v8::Local<v8::String> str) {
+  // Match Nan::Utf8String on empty handles (e.g. unloaded scripts).
   if (str.IsEmpty() || str->Length() == 0) {
     return {};
   }
   v8::HandleScope scope(isolate);
 #if NODE_MAJOR_VERSION >= 24
-  const size_t len = str->Utf8LengthV2(isolate);
-  std::string out(len, '\0');
-  const size_t written = str->WriteUtf8V2(
-      isolate, out.data(), len, v8::String::WriteFlags::kReplaceInvalidUtf8);
-  out.resize(written);
+  std::string out(str->Utf8LengthV2(isolate), '\0');
+  str->WriteUtf8V2(isolate,
+                   out.data(),
+                   out.size(),
+                   v8::String::WriteFlags::kReplaceInvalidUtf8);
 #else
-  const int len = str->Utf8Length(isolate);
-  std::string out(static_cast<size_t>(len), '\0');
-  const int written = str->WriteUtf8(
+  std::string out(static_cast<size_t>(str->Utf8Length(isolate)), '\0');
+  str->WriteUtf8(
       isolate,
       out.data(),
-      len,
+      static_cast<int>(out.size()),
       nullptr,
       v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
-  out.resize(static_cast<size_t>(written));
 #endif
   return out;
 }

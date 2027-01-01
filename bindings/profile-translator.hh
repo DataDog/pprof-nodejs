@@ -47,9 +47,6 @@ class ProfileTranslator {
   }
 
   v8::Local<v8::String> NewString(std::string_view str) {
-    if (str.empty()) {
-      return v8::String::Empty(isolate);
-    }
     return v8::String::NewFromUtf8(isolate,
                                    str.data(),
                                    v8::NewStringType::kNormal,
