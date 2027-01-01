@@ -835,9 +835,7 @@ WallProfiler* WallProfiler::Unwrap(Local<Object> object) {
 }
 
 void WallProfiler::WeakCallback(const WeakCallbackInfo<WallProfiler>& info) {
-  WallProfiler* wrap = info.GetParameter();
-  wrap->handle_.Reset();
-  delete wrap;
+  delete info.GetParameter();
 }
 
 void WallProfiler::Dispose(Isolate* isolate, bool removeCleanupHook) {
@@ -1294,17 +1292,17 @@ Result WallProfiler::StopImpl(bool restart, v8::Local<v8::Value>& profile) {
 void WallProfiler::Init(Local<Object> target) {
   auto isolate = v8::Isolate::GetCurrent();
   auto context = isolate->GetCurrentContext();
+  auto key = [isolate](const auto& literal) {
+    return String::NewFromUtf8Literal(
+        isolate, literal, NewStringType::kInternalized);
+  };
   Local<FunctionTemplate> tpl = FunctionTemplate::New(isolate, New);
-  Local<String> className = String::NewFromUtf8Literal(
-      isolate, "TimeProfiler", NewStringType::kInternalized);
+  Local<String> className = key("TimeProfiler");
   tpl->SetClassName(className);
   tpl->InstanceTemplate()->SetInternalFieldCount(1);
 
   tpl->InstanceTemplate()->SetNativeDataProperty(
-      String::NewFromUtf8Literal(
-          isolate, "context", NewStringType::kInternalized),
-      GetContext,
-      SetContext);
+      key("context"), GetContext, SetContext);
 
   NODE_SET_PROTOTYPE_METHOD(tpl, "start", Start);
   NODE_SET_PROTOTYPE_METHOD(tpl, "stop", Stop);
@@ -1318,24 +1316,18 @@ void WallProfiler::Init(Local<Object> target) {
                                                Signature::New(isolate, tpl),
                                                1,
                                                ConstructorBehavior::kThrow);
-  auto createHolderName = String::NewFromUtf8Literal(
-      isolate, "createContextHolder", NewStringType::kInternalized);
+  auto createHolderName = key("createContextHolder");
   createHolderTpl->SetClassName(createHolderName);
   tpl->PrototypeTemplate()->Set(createHolderName, createHolderTpl);
 
-  tpl->InstanceTemplate()->SetNativeDataProperty(
-      String::NewFromUtf8Literal(
-          isolate, "state", NewStringType::kInternalized),
-      SharedArrayGetter);
+  tpl->InstanceTemplate()->SetNativeDataProperty(key("state"),
+                                                 SharedArrayGetter);
 
-  tpl->InstanceTemplate()->SetNativeDataProperty(
-      String::NewFromUtf8Literal(
-          isolate, "metrics", NewStringType::kInternalized),
-      GetMetrics);
+  tpl->InstanceTemplate()->SetNativeDataProperty(key("metrics"), GetMetrics);
 
   auto ctor = tpl->GetFunction(context).ToLocalChecked();
   PerIsolateData::For(isolate)->WallProfilerConstructor().Reset(isolate, ctor);
-  (void)target->Set(context, className, ctor);
+  target->Set(context, className, ctor).Check();
   // V8 property attributes are bit flags; combined values are valid.
   // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange)
   v8::PropertyAttribute ReadOnlyDontDelete =
@@ -1345,21 +1337,15 @@ void WallProfiler::Init(Local<Object> target) {
 
   v8::Local<Object> constants = v8::Object::New(isolate);
   constants
-      ->DefineOwnProperty(
-          context,
-          String::NewFromUtf8Literal(
-              isolate, "kSampleCount", NewStringType::kInternalized),
-          Integer::New(isolate, kSampleCount),
-          ReadOnlyDontDelete)
-      .FromJust();
+      ->DefineOwnProperty(context,
+                          key("kSampleCount"),
+                          Integer::New(isolate, kSampleCount),
+                          ReadOnlyDontDelete)
+      .Check();
   target
       ->DefineOwnProperty(
-          context,
-          String::NewFromUtf8Literal(
-              isolate, "constants", NewStringType::kInternalized),
-          constants,
-          ReadOnlyDontDelete)
-      .FromJust();
+          context, key("constants"), constants, ReadOnlyDontDelete)
+      .Check();
 }
 
 v8::CpuProfiler* WallProfiler::CreateV8CpuProfiler() {
