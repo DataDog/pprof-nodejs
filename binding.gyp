@@ -26,8 +26,7 @@
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
-                            "bindings",
-                            "<!(node -e \"require('nan')\")"
+                            "bindings"
                         ]
                     }
                 ]
@@ -53,8 +52,7 @@
                             "bindings/otel-thread-ctx.cc"
                         ],
                         "include_dirs": [
-                            "bindings",
-                            "<!(node -e \"require('nan')\")"
+                            "bindings"
                         ]
                     }
                 ]
