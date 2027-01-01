@@ -67,7 +67,8 @@
                 'OS == "win"',
                 {
                     "defines": [
-                        "NOMINMAX"
+                        "NOMINMAX",
+                        "WIN32_LEAN_AND_MEAN"
                     ],
                     'msvs_settings': {
                         'VCCLCompilerTool': {
