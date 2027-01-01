@@ -663,7 +663,7 @@ void InterruptCallback(v8::Isolate* isolate, void* data) {
   auto state = PerIsolateData::For(isolate)->GetHeapProfilerState();
   // The interrupt is requested from NearHeapLimit but runs later, so
   // StopSamplingHeapProfiler() may have dropped the state in between.
-  if (!state || !state->profile || state->callback.IsEmpty()) {
+  if (!state || !state->profile) {
     return;
   }
   // Own it first: translating and the callback can re-enter NearHeapLimit.
