@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "per-isolate-data.hh"
+#include "v8-compat.hh"
 
 namespace dd {
 

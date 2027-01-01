@@ -16,9 +16,9 @@
 
 #include "sampling-heap-pruner.hh"
 
-#include <node_version.h>
+#include "v8-compat.hh"
 
-#if !defined(_WIN32) && NODE_MAJOR_VERSION == 26
+#if DD_USE_SAMPLING_HEAP_PRUNER
 
 #include "defer.hh"
 

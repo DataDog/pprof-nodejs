@@ -24,10 +24,10 @@
 
 #include "allocation-profile.hh"
 #include "node.h"
-#include "node_version.h"
 #include "profilers/sampling-heap-pruner.hh"
 #include "tap.h"
 #include "translate-heap-profile.hh"
+#include "v8-compat.hh"
 #include "v8.h"
 
 namespace {
@@ -36,7 +36,7 @@ v8::AllocationProfile::Sample MakeAllocationSample(uint32_t node_id,
                                                    unsigned int count,
                                                    uint64_t sample_id,
                                                    bool is_live) {
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   return {node_id, size, count, sample_id, is_live};
 #else
   (void)is_live;
@@ -58,7 +58,7 @@ void TestBuildAllocationStatsByNodeId(Tap& t) {
   const auto& node1_size100 = stats_by_node_id.at(1).at(100);
   t.equal(node1_size100.alloc_objects, static_cast<uint64_t>(5));
   t.equal(node1_size100.alloc_space_bytes, static_cast<uint64_t>(500));
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   t.equal(node1_size100.inuse_objects, static_cast<uint64_t>(3));
   t.equal(node1_size100.inuse_space_bytes, static_cast<uint64_t>(300));
 #else
@@ -107,7 +107,7 @@ void TestBuildAllocationStatsWithWatermark(Tap& t) {
   t.equal(stats1.at(1).at(100).alloc_space_bytes, static_cast<uint64_t>(500));
   t.equal(stats1.at(2).at(64).alloc_objects, static_cast<uint64_t>(4));
   t.equal(stats1.at(2).at(64).alloc_space_bytes, static_cast<uint64_t>(256));
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   t.equal(dead_count, static_cast<size_t>(2));
   t.equal(stats1.at(1).at(100).inuse_objects, static_cast<uint64_t>(3));
   t.equal(stats1.at(1).at(100).inuse_space_bytes, static_cast<uint64_t>(300));
@@ -131,7 +131,7 @@ void TestBuildAllocationStatsWithWatermark(Tap& t) {
   auto stats2 =
       dd::BuildAllocationStatsByNodeId(window2, &watermark, &dead_count);
   t.equal(watermark, static_cast<uint64_t>(25));
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   t.equal(dead_count, static_cast<size_t>(3));
   // Node 3 only had an old dead sample, so it must be omitted entirely.
   t.equal(stats2.size(), static_cast<size_t>(1));
@@ -158,7 +158,7 @@ void TestBuildAllocationStatsWithWatermark(Tap& t) {
   auto stats3 =
       dd::BuildAllocationStatsByNodeId(window3, &watermark, &dead_count);
   t.equal(watermark, static_cast<uint64_t>(25));
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   t.equal(dead_count, static_cast<size_t>(1));
   t.equal(stats3.at(1).at(100).inuse_objects, static_cast<uint64_t>(3));
   t.equal(stats3.at(1).at(100).inuse_space_bytes, static_cast<uint64_t>(300));
@@ -201,7 +201,7 @@ void TestBuildAllocationStatsWithWatermark(Tap& t) {
   };
   auto live_only_stats = dd::BuildAllocationStatsByNodeId(
       mixed, nullptr, nullptr, /*live_only=*/true);
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   t.equal(live_only_stats.size(), static_cast<size_t>(1));
   t.equal(live_only_stats.count(2), static_cast<size_t>(0));
   t.equal(live_only_stats.at(1).size(), static_cast<size_t>(1));
@@ -277,7 +277,7 @@ void TestSamplingHeapPrunerDowngrade(Tap& t) {
   std::unique_ptr<v8::AllocationProfile> no_profile(hp->GetAllocationProfile());
   t.equal(no_profile.get() == nullptr, true);
 
-#if !defined(_WIN32) && NODE_MAJOR_VERSION == 26
+#if DD_USE_SAMPLING_HEAP_PRUNER
   // Start -> second Start() is a no-op -> BuildStats with mismatched synthetic
   // sample count -> detaches and schedules pending downgrade -> Prune()
   // downgrades V8 to live-only mode.

@@ -23,12 +23,8 @@
 
 #include "per-isolate-data.hh"
 #include "profile-translator.hh"
+#include "v8-compat.hh"
 #include "v8-utils.hh"
-
-#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
-#error                                                                         \
-    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
-#endif
 
 namespace dd {
 

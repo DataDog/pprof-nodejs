@@ -21,6 +21,7 @@
 #include "heap.hh"
 #include "per-isolate-data.hh"
 #include "translate-heap-profile.hh"
+#include "v8-compat.hh"
 #include "v8-utils.hh"
 
 #include <algorithm>
@@ -32,7 +33,6 @@
 #include <vector>
 
 #include <node.h>
-#include <node_version.h>
 #include <v8-profiler.h>
 
 namespace dd {
@@ -415,7 +415,7 @@ static void CaptureProfile(v8::Isolate* isolate,
     return;
   }
 
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
   const auto& samples = profile->GetSamples();
   if (state->pruner.IsActive()) {
     if (!state->callback.IsEmpty()) {

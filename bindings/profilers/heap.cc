@@ -21,12 +21,12 @@
 #include "per-isolate-data.hh"
 #include "sampling-heap-pruner.hh"
 #include "translate-heap-profile.hh"
+#include "v8-compat.hh"
 #include "v8-utils.hh"
 
 #include <memory>
 
 #include <node.h>
-#include <node_version.h>
 #include <v8-profiler.h>
 
 namespace dd {
@@ -59,7 +59,7 @@ void HeapProfiler::StartSamplingHeapProfiler(
     }
     stack_depth = info[1].As<v8::Integer>()->Value();
     allocations = info.Length() == 3 && info[2].As<v8::Boolean>()->Value();
-#if NODE_MAJOR_VERSION < 26
+#if !DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
     if (allocations) {
       return ThrowError(isolate,
                         "Allocation profiling requires Node.js 26 or newer.");

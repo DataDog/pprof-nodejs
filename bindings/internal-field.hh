@@ -19,13 +19,15 @@
 #include <node.h>
 #include <v8.h>
 
+#include "v8-compat.hh"
+
 namespace dd {
 
 // Read and write the embedder pointer stored in an object's internal field.
 // Node 26 requires an EmbedderDataTypeTag on both ends.
 
 inline void* GetAlignedPointerFromInternalField(v8::Object* object, int index) {
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_EMBEDDER_DATA_TYPE_TAG
   return object->GetAlignedPointerFromInternalField(
       index, v8::kEmbedderDataTypeTagDefault);
 #else
@@ -36,7 +38,7 @@ inline void* GetAlignedPointerFromInternalField(v8::Object* object, int index) {
 inline void SetAlignedPointerInInternalField(v8::Local<v8::Object> object,
                                              int index,
                                              void* value) {
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_EMBEDDER_DATA_TYPE_TAG
   object->SetAlignedPointerInInternalField(
       index, value, v8::kEmbedderDataTypeTagDefault);
 #else

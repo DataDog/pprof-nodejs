@@ -20,6 +20,7 @@
 #include "otel-thread-ctx.hh"
 #include "profilers/heap.hh"
 #include "profilers/wall.hh"
+#include "v8-compat.hh"
 
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -37,7 +38,7 @@
 // instead of inferring it from the Node version, process.execArgv, or whether
 // run() happens to dispatch through the instance's enterWith.
 static void CpedMapContains(const v8::FunctionCallbackInfo<v8::Value>& info) {
-#if NODE_MAJOR_VERSION >= 22
+#if DD_V8_HAS_CPED
   // A malformed call must not accidentally answer true by comparing an absent
   // key's undefined against an undefined expected value.
   if (info.Length() >= 2) {

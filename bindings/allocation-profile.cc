@@ -20,14 +20,8 @@
 #include <optional>
 #include <string_view>
 
-#include <node_version.h>
-
 #include "per-isolate-data.hh"
-
-#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
-#error                                                                         \
-    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
-#endif
+#include "v8-compat.hh"
 
 using namespace v8;
 
@@ -104,7 +98,7 @@ AllocationProfileNodeStatsMap BuildAllocationStatsByNodeId(
       max_sample_id = sample.sample_id;
     }
 
-#if NODE_MAJOR_VERSION >= 26
+#if DD_V8_HAS_ALLOCATION_SAMPLE_LIVENESS
     const bool live = sample.is_live;
 #else
     constexpr bool live = true;

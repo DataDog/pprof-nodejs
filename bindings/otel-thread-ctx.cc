@@ -34,6 +34,7 @@
 #include "otel-thread-ctx.hh"
 
 #include "internal-field.hh"
+#include "v8-compat.hh"
 
 #include <node.h>
 #include <v8-internal.h>
@@ -50,11 +51,11 @@
 // Byte offset, within an object created from an API template such as
 // ThreadContext's, of the pointer stored in internal field 0. Different
 // in some Node.js versions.
-#if NODE_MAJOR_VERSION >= 23
+#if DD_V8_HAS_API_OBJECT_EMBEDDER_SLOTS_HEADER
 constexpr int kRecordSlotOffset =
     v8::internal::Internals::kJSAPIObjectWithEmbedderSlotsHeaderSize +
     v8::internal::Internals::kEmbedderDataSlotExternalPointerOffset;
-#elif NODE_MAJOR_VERSION >= 22
+#elif DD_V8_HAS_CPED
 constexpr int kRecordSlotOffset =
     v8::internal::Internals::kJSObjectHeaderSize +
     v8::internal::Internals::kEmbedderDataSlotExternalPointerOffset;
@@ -511,7 +512,7 @@ bool CtxWrap::EncodeAttrs(Isolate* isolate,
         existing_size + written + 2u + max_utf8 <= MAX_ATTRS_DATA_SIZE) {
       v_budget = static_cast<int>(max_utf8);
     } else {
-#if NODE_MAJOR_VERSION >= 24
+#if DD_V8_HAS_WRITE_UTF8_V2
       int v_utf8_len = static_cast<int>(v->Utf8LengthV2(isolate));
 #else
       int v_utf8_len = v->Utf8Length(isolate);
@@ -533,7 +534,7 @@ bool CtxWrap::EncodeAttrs(Isolate* isolate,
     // WriteUtf8 returns the actual number of bytes written, which can be
     // less than v_budget when the cap lands inside a multibyte codepoint
     // — WriteUtf8 stops before writing a partial sequence.
-#if NODE_MAJOR_VERSION >= 24
+#if DD_V8_HAS_WRITE_UTF8_V2
     int v_written = static_cast<int>(
         v->WriteUtf8V2(isolate,
                        reinterpret_cast<char*>(&out[written + 2]),
@@ -890,7 +891,7 @@ void StoreAls(const FunctionCallbackInfo<Value>& args) {
   Local<Object> obj = args[0].As<Object>();
   otel_thread_ctx_nodejs_v1.als_identity_hash = obj->GetIdentityHash();
   otel_thread_ctx_nodejs_v1.als_handle = Global<Object>(isolate, obj);
-#if NODE_MAJOR_VERSION >= 22
+#if DD_V8_HAS_CPED
   v8::internal::Address* slot = reinterpret_cast<v8::internal::Address*>(
       reinterpret_cast<char*>(isolate) +
       v8::internal::Internals::kContinuationPreservedEmbedderDataOffset);
@@ -914,7 +915,7 @@ void StoreAls(const FunctionCallbackInfo<Value>& args) {
   // Cache the per-isolate undefined singleton's tagged address. Undefined
   // is a read-only-roots heap object, never moves, so a cached numeric
   // address is fine — no Global<> tracking needed.
-#if NODE_MAJOR_VERSION >= 22
+#if DD_V8_HAS_CPED
   otel_thread_ctx_nodejs_v1.undefined_addr =
       v8::internal::ValueHelper::ValueAsAddress(*v8::Undefined(isolate));
 #else
@@ -960,7 +961,7 @@ static_assert(v8::internal::Internals::kJSObjectHeaderSize == 0x18,
               "unexpected V8 JSObject header size");
 static_assert(v8::internal::Internals::kFixedArrayHeaderSize == 0x10,
               "unexpected V8 FixedArray header size");
-#if NODE_MAJOR_VERSION >= 22
+#if DD_V8_HAS_CPED
 // Node < 22 lacks this constant; the contract is unusable there anyway,
 // as it has no ContinuationPreservedEmbedderData either (see StoreAls).
 constexpr int kEmbedderDataSlotExternalPtrOffset =
@@ -974,7 +975,7 @@ static_assert(kEmbedderDataSlotExternalPtrOffset == 0,
 // at the offset.
 bool RecordSlotOffsetHolds(v8::Isolate* isolate,
                            v8::Local<v8::Context> context) {
-#if NODE_MAJOR_VERSION >= 22
+#if DD_V8_HAS_CPED
   v8::HandleScope scope(isolate);
   v8::Local<v8::ObjectTemplate> tpl = v8::ObjectTemplate::New(isolate);
   tpl->SetInternalFieldCount(1);

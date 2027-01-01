@@ -17,19 +17,13 @@
 #pragma once
 
 #include <node.h>
-#include <v8-version.h>
 #include <v8.h>
 #include <array>
 #include <cstddef>
 #include <memory>
 #include <string_view>
 
-// v8::DictionaryTemplate landed in V8 12.3, i.e. Node.js >= 22.
-#if V8_MAJOR_VERSION > 12 || (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION >= 3)
-#define DD_V8_HAS_DICTIONARY_TEMPLATE 1
-#else
-#define DD_V8_HAS_DICTIONARY_TEMPLATE 0
-#endif
+#include "v8-compat.hh"
 
 namespace dd {
 

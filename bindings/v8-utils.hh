@@ -16,9 +16,10 @@
 
 #pragma once
 
-#include <node_version.h>
 #include <v8.h>
 #include <string>
+
+#include "v8-compat.hh"
 
 namespace dd {
 
@@ -44,7 +45,7 @@ inline std::string ToStdString(v8::Isolate* isolate,
     return {};
   }
   v8::HandleScope scope(isolate);
-#if NODE_MAJOR_VERSION >= 24
+#if DD_V8_HAS_WRITE_UTF8_V2
   std::string out(str->Utf8LengthV2(isolate), '\0');
   str->WriteUtf8V2(isolate,
                    out.data(),

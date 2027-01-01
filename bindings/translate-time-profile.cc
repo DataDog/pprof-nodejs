@@ -15,16 +15,11 @@
  */
 
 #include "translate-time-profile.hh"
-#include <v8-version.h>
 #include <string_view>
 #include <vector>
 #include "per-isolate-data.hh"
 #include "profile-translator.hh"
-
-#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
-#error                                                                         \
-    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
-#endif
+#include "v8-compat.hh"
 
 namespace dd {
 
@@ -127,8 +122,7 @@ class TimeProfileTranslator : ProfileTranslator {
                            scriptName,
                            scriptId,
                            NewInteger(entry.line),
-// V8 14+ (Node.js 25+) added column field to LineTick struct
-#if V8_MAJOR_VERSION >= 14
+#if DD_V8_HAS_LINE_TICK_COLUMN
                            NewInteger(entry.column),
 #else
                            zero,

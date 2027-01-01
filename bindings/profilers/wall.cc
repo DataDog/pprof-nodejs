@@ -33,17 +33,11 @@
 #include "map-get.hh"
 #include "per-isolate-data.hh"
 #include "translate-time-profile.hh"
+#include "v8-compat.hh"
 #include "v8-utils.hh"
 #include "wall.hh"
 
-// #if on an undefined macro is 0, which would silently drop the fast path.
-#ifndef DD_V8_HAS_DICTIONARY_TEMPLATE
-#error                                                                         \
-    "DD_V8_HAS_DICTIONARY_TEMPLATE undefined; per-isolate-data.hh not included"
-#endif
-
-#ifndef _WIN32
-#define DD_WALL_USE_SIGPROF true
+#if DD_WALL_USE_SIGPROF
 
 // Declare v8::base::TimeTicks::Now. It is exported from the node executable so
 // our addon will be able to dynamically link to the symbol when loaded.
@@ -53,25 +47,17 @@ struct TimeTicks {  // NOLINT(misc-use-internal-linkage)
   static int64_t Now();
 };
 }  // namespace base
-#if NODE_MAJOR_VERSION >= 22
-
-// Available from 22.7.0
-#define DD_WALL_USE_CPED true
-
+#if DD_WALL_ASYNC_ID_USES_CONTEXT
 namespace internal {
-#if NODE_MAJOR_VERSION < 25
+#if !DD_V8_DECLARES_HANDLE_SCOPE_DATA
 struct HandleScopeData {  // NOLINT(misc-use-internal-linkage)
   v8::internal::Address* next;
   v8::internal::Address* limit;
 };
-#endif  // NODE_MAJOR_VERSION < 25
-#if NODE_MAJOR_VERSION >= 24
+#endif
 constexpr int kHandleBlockSize = v8::internal::KB - 2;
-#endif  // NODE_MAJOR_VERSION >= 24
 }  // namespace internal
-#else  // NODE_MAJOR_VERSION >= 22
-#define DD_WALL_USE_CPED false
-#endif  //
+#endif  // DD_WALL_ASYNC_ID_USES_CONTEXT
 }  // namespace v8
 
 static int64_t Now() {
@@ -79,8 +65,6 @@ static int64_t Now() {
 };
 
 #else
-#define DD_WALL_USE_SIGPROF false
-#define DD_WALL_USE_CPED false
 
 static int64_t Now() {
   return 0;
@@ -322,8 +306,7 @@ namespace {
 // counts the threads that are starting a profiler, and enables compaction again
 // when the last one is done. Node.js and Electron don't freeze V8 flags after
 // initialization, which setting them at runtime needs.
-#if (V8_MAJOR_VERSION == 11 && V8_MINOR_VERSION >= 6) ||                       \
-    (V8_MAJOR_VERSION == 12 && V8_MINOR_VERSION < 7)
+#if DD_V8_HAS_CODE_SPACE_COMPACTION_DEADLOCK
 class CodeSpaceCompactionPause {
  public:
   CodeSpaceCompactionPause() : active_(Needed()) {
@@ -1574,7 +1557,7 @@ void WallProfiler::Dispose(const FunctionCallbackInfo<Value>& info) {
   delete profiler;
 }
 
-#if NODE_MAJOR_VERSION >= 24 && DD_WALL_USE_SIGPROF
+#if DD_WALL_ASYNC_ID_USES_CONTEXT
 // Returns the number of free Address slots for Locals that can be returned by
 // the isolate without triggering memory allocation.
 static int GetFreeLocalSlotCount(Isolate* isolate) {
@@ -1595,7 +1578,7 @@ static double GetAsyncIdNoGC(v8::Isolate* isolate) {
     // Must not try to create a handle scope if isolate is not in use.
     return -1;
   }
-#if NODE_MAJOR_VERSION >= 24 && DD_WALL_USE_SIGPROF
+#if DD_WALL_ASYNC_ID_USES_CONTEXT
   if (GetFreeLocalSlotCount(isolate) < 1) {
     // Must not try to create a handle scope if we can't create one local handle
     // (return value of GetEnteredOrMicrotaskContext) without allocation.
