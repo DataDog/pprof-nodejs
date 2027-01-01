@@ -649,7 +649,7 @@ void HeapProfiler::MonitorOutOfMemory(
   state->isMainThread = info[6].As<v8::Boolean>()->Value();
   state->automatic_heap_extension = info[7].As<v8::Boolean>()->Value();
   if (!info[4]->IsNullOrUndefined() && state->callbackMode != kNoCallback) {
-    state->callback.Reset(info[4].As<v8::Function>());
+    state->callback.Reset(isolate, info[4].As<v8::Function>());
   }
 
   if (!state->callback.IsEmpty() && (state->callbackMode & kAsyncCallback)) {
@@ -671,8 +671,9 @@ void InterruptCallback(v8::Isolate* isolate, void* data) {
 
   v8::Local<v8::Value> argv[1] = {
       dd::TranslateAllocationProfile(profile.get())};
-  Nan::AsyncResource resource("NearHeapLimit");
-  state->callback.Call(1, argv, &resource);
+  node::AsyncResource resource(
+      isolate, v8::Object::New(isolate), "NearHeapLimit");
+  (void)resource.MakeCallback(state->callback.Get(isolate), 1, argv);
 }
 
 void AsyncCallback(uv_async_t* handle) {

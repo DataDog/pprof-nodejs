@@ -25,7 +25,6 @@
 #include <string>
 #include <vector>
 
-#include <nan.h>
 #include <node.h>
 #include <uv.h>
 #include <v8.h>
@@ -98,7 +97,7 @@ struct HeapProfilerState {
     // async is dynamically allocated so that its lifetime can be different
     // from the one of HeapProfilerState since uv_close is asynchronous
     async = new uv_async_t();
-    uv_async_init(Nan::GetCurrentEventLoop(), async, AsyncCallback);
+    uv_async_init(node::GetCurrentEventLoop(isolate), async, AsyncCallback);
     uv_unref(reinterpret_cast<uv_handle_t*>(async));
   }
 
@@ -125,7 +124,7 @@ struct HeapProfilerState {
   std::vector<std::string> export_command;
   SamplingHeapPruner pruner;
   bool dumpProfileOnStderr = false;
-  Nan::Callback callback;
+  v8::Global<v8::Function> callback;
   uint32_t callbackMode = 0;
   bool isMainThread = true;
   bool callbackInstalled = false;
